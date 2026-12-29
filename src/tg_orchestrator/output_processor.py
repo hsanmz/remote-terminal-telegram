@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from .cli_output_parser import ParsedTurn, parse_cli_output
 from .terminal_observer import TerminalSnapshot
+
+
+def _clock_label() -> str:
+    return datetime.now().strftime("%H:%M")
 
 
 def _fp(kind: str, cli: str, prompt: str, body: str, errors: list[str]) -> str:
@@ -33,7 +38,7 @@ def _merge_unique(target: list[str], incoming: list[str]) -> None:
 
 @dataclass(slots=True)
 class ProcessedReport:
-    kind: str  # success | failed | waiting | running | interrupted | exited
+    kind: str  # success | failed | waiting | running | stalled | interrupted | exited
     cli: str
     title: str = ""
     final_response: str = ""
@@ -49,6 +54,9 @@ class ProcessedReport:
     workdir: str = ""
     replace_status: bool = False
     modal_hint: bool = False
+    elapsed_seconds: float = 0.0
+    stalled_seconds: float = 0.0
+    updated_at_label: str = ""
 
 
 @dataclass(slots=True)
@@ -67,6 +75,11 @@ class TopicOutputBuffer:
     last_modal_key: str = ""
     last_running_fingerprint: str = ""
     last_running_sent_at: float = -1.0
+    running_started_at: float = -1.0
+    last_progress_hash: str = ""
+    last_progress_at: float = -1.0
+    last_heartbeat_at: float = -1.0
+    stall_warned: bool = False
     status_message_id: int | None = None
     last_status: str = "idle"
     retry_failures: int = 0
@@ -83,14 +96,26 @@ class TopicOutputBuffer:
         self.test_results.clear()
         self.build_results.clear()
         self.last_running_fingerprint = ""
+        self.running_started_at = -1.0
+        self.last_progress_hash = ""
+        self.last_progress_at = -1.0
+        self.last_heartbeat_at = -1.0
+        self.stall_warned = False
 
 
 class OutputProcessor:
     """Processes internal TerminalSnapshots into deduplicated user-facing reports."""
 
-    def __init__(self, running_interval_seconds: float = 12.0) -> None:
+    def __init__(
+        self,
+        running_interval_seconds: float = 12.0,
+        heartbeat_interval_seconds: float = 30.0,
+        stall_warning_seconds: float = 300.0,
+    ) -> None:
         self._buffers: dict[int, TopicOutputBuffer] = {}
         self.running_interval_seconds = running_interval_seconds
+        self.heartbeat_interval_seconds = heartbeat_interval_seconds
+        self.stall_warning_seconds = stall_warning_seconds
 
     def buffer_for(self, topic_id: int) -> TopicOutputBuffer:
         buf = self._buffers.get(topic_id)
@@ -198,15 +223,53 @@ class OutputProcessor:
         if turn.state == "running":
             buf.in_flight = True
             buf.last_status = "running"
+            if buf.running_started_at < 0.0:
+                buf.running_started_at = now
+                buf.last_progress_at = now
+                buf.last_progress_hash = snapshot.snapshot_hash
+                buf.stall_warned = False
+            elif snapshot.snapshot_hash != buf.last_progress_hash:
+                buf.last_progress_hash = snapshot.snapshot_hash
+                buf.last_progress_at = now
+                buf.stall_warned = False
+
+            elapsed = max(0.0, now - buf.running_started_at)
+            stalled_for = max(0.0, now - buf.last_progress_at)
+            if (
+                not buf.stall_warned
+                and self.stall_warning_seconds > 0
+                and stalled_for >= self.stall_warning_seconds
+            ):
+                buf.stall_warned = True
+                buf.last_heartbeat_at = now
+                sfp = _fp("stalled", turn.cli, buf.current_prompt, f"{int(stalled_for // 60)}m", [])
+                return turn, ProcessedReport(
+                    kind="stalled",
+                    cli=turn.cli,
+                    title=buf.current_prompt,
+                    tool_count=len(buf.tool_calls),
+                    fingerprint=sfp,
+                    workdir=snapshot.pane_path,
+                    elapsed_seconds=elapsed,
+                    stalled_seconds=stalled_for,
+                    updated_at_label=_clock_label(),
+                )
+
             rfp = _fp("running", turn.cli, buf.current_prompt, str(len(buf.tool_calls)), [])
-            should_emit = (
-                rfp != buf.last_running_fingerprint
-                and (buf.last_running_sent_at < 0.0 or now - buf.last_running_sent_at >= self.running_interval_seconds)
+            first_running = buf.last_running_sent_at < 0.0
+            progress_due = rfp != buf.last_running_fingerprint and (
+                now - buf.last_running_sent_at >= self.running_interval_seconds
             )
-            if not should_emit:
+            heartbeat_due = (
+                self.heartbeat_interval_seconds > 0
+                and buf.last_heartbeat_at >= 0.0
+                and now - buf.last_heartbeat_at >= self.heartbeat_interval_seconds
+            )
+            if not (first_running or progress_due or heartbeat_due):
                 return turn, None
             buf.last_running_fingerprint = rfp
             buf.last_running_sent_at = now
+            buf.last_heartbeat_at = now
             return turn, ProcessedReport(
                 kind="running",
                 cli=turn.cli,
@@ -215,6 +278,8 @@ class OutputProcessor:
                 fingerprint=rfp,
                 workdir=snapshot.pane_path,
                 replace_status=True,
+                elapsed_seconds=elapsed,
+                updated_at_label=_clock_label(),
             )
 
         if turn.state == "interrupted":

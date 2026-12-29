@@ -28,6 +28,7 @@ from telegram.ext import (
 
 from .config import Config
 from .dashboard import publish_dashboard, render_dashboard
+from .healthcheck import HealthcheckPinger
 from .lifecycle import (
     TELEGRAM_TOPIC_API_NOTE,
     audit_orphans,
@@ -218,7 +219,15 @@ class OrchestratorBot:
         self._last_dashboard_text: Optional[str] = None
         self._last_dashboard_msg_id: Optional[int] = None
         self.observer = TerminalObserver()
-        self.processor = OutputProcessor(running_interval_seconds=12.0)
+        self.processor = OutputProcessor(
+            running_interval_seconds=12.0,
+            heartbeat_interval_seconds=config.heartbeat_interval_seconds,
+            stall_warning_seconds=config.stall_warning_seconds,
+        )
+        self.healthcheck = HealthcheckPinger(
+            url=config.healthcheck_url,
+            interval_seconds=config.healthcheck_interval_seconds,
+        )
         from .remote_control import RemoteControl
 
         self.remote = RemoteControl(self)
@@ -1574,11 +1583,13 @@ class OrchestratorBot:
         except TelegramError as exc:
             logger.warning("Failed to register bot menu commands: %s", exc)
         await self.reconcile_on_startup()
+        self.healthcheck.start()
         await self._refresh_dashboard_safe()
         logger.info("Bot started. Authorized chat=%s user=%s", self.config.allowed_chat_id, self.config.allowed_user_id)
 
     async def post_shutdown(self, app: Application) -> None:
         self._shutting_down = True
+        await self.healthcheck.stop()
         if self._quota_task and not self._quota_task.done():
             self._quota_task.cancel()
             try:

@@ -158,6 +158,10 @@ All configuration lives in `.env` (never committed). See [`.env.example`](.env.e
 | `TMUX_PREFIX` | — | `tgorch` | Ownership prefix for managed `tmux` sessions |
 | `OUTPUT_MAX_CHARS` | — | `3500` | Max characters per Telegram message chunk (< 4096) |
 | `CAPTURE_LINES` | — | `200` | Scrollback lines captured per internal observation |
+| `HEARTBEAT_INTERVAL_SECONDS` | — | `30` | Edit the `⏳` running status with elapsed time & clock (`0` disables) |
+| `STALL_WARNING_SECONDS` | — | `300` | Alert once if a running CLI shows zero progress for N seconds (`0` disables) |
+| `HEALTHCHECK_URL` | — | `""` | Optional dead-man's switch URL (e.g. Healthchecks.io / Uptime Kuma) |
+| `HEALTHCHECK_INTERVAL_SECONDS` | — | `60` | Ping interval in seconds (minimum `15`) |
 
 ---
 
@@ -263,6 +267,10 @@ stateDiagram-v2
 ```
 
 - **Reversible close**: closing a topic natively in Telegram pauses monitoring and invalidates stale inline buttons while **preserving the `tmux` session**.
+- **Loading vs stuck vs offline detection**:
+  - While running, the bot edits a single status bubble (`⏳ AGY lagi jalan · 2 langkah · 1m 20s · 00:15`) every `HEARTBEAT_INTERVAL_SECONDS`.
+  - If a running CLI shows **no terminal change** for `STALL_WARNING_SECONDS` (default 5 min), it sends one automatic warning: `⚠️ AGY belum ada progres 5m`.
+  - If the host/laptop sleeps or loses internet, configure `HEALTHCHECK_URL` (e.g. free [Healthchecks.io](https://healthchecks.io/) or Uptime Kuma) so an external server alerts your Telegram when pings stop.
 - **Safe startup recovery**: `post_shutdown()` never overwrites `state.json` if `state.load()` did not complete (preventing accidental wipes on startup timeouts). Already-delivered completion fingerprints are seeded into memory on restart so finished reports are never re-sent.
 
 ---
@@ -318,6 +326,7 @@ remote-terminal-telegram/
 │   ├── topic_manager.py          # Forum topic API wrapper
 │   ├── lifecycle.py              # Topic service events & orphan audit
 │   ├── dashboard.py              # Pinned General dashboard
+│   ├── healthcheck.py            # Optional external dead-man's switch pinger
 │   ├── quota.py                  # Cached provider quota sync
 │   ├── monitor.py                # State classification regex patterns
 │   ├── output_text.py            # ANSI stripping & fence-aware splitting

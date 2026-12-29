@@ -44,6 +44,10 @@ class Config:
     capture_lines: int = 200
     tmux_prefix: str = "tgorch"
     cli_paths: dict[str, str] = field(default_factory=dict)
+    stall_warning_seconds: float = 300.0
+    heartbeat_interval_seconds: float = 30.0
+    healthcheck_url: str = ""
+    healthcheck_interval_seconds: float = 60.0
 
     @classmethod
     def from_env(cls, env_file: str | None = None) -> "Config":
@@ -62,6 +66,10 @@ class Config:
         output_max_chars = int(os.getenv("OUTPUT_MAX_CHARS", "3500"))
         capture_lines = int(os.getenv("CAPTURE_LINES", "200"))
         tmux_prefix = os.getenv("TMUX_PREFIX", "tgorch").strip() or "tgorch"
+        stall_warning_seconds = max(0.0, float(os.getenv("STALL_WARNING_SECONDS", "300")))
+        heartbeat_interval_seconds = max(0.0, float(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "30")))
+        healthcheck_url = os.getenv("HEALTHCHECK_URL", "").strip()
+        healthcheck_interval_seconds = max(15.0, float(os.getenv("HEALTHCHECK_INTERVAL_SECONDS", "60")))
         cli_paths = {
             "opencode": os.getenv("OPENCODE_BIN", "opencode").strip() or "opencode",
             "codex": os.getenv("CODEX_BIN", "codex").strip() or "codex",
@@ -78,6 +86,10 @@ class Config:
             capture_lines=capture_lines,
             tmux_prefix=tmux_prefix,
             cli_paths=cli_paths,
+            stall_warning_seconds=stall_warning_seconds,
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
+            healthcheck_url=healthcheck_url,
+            healthcheck_interval_seconds=healthcheck_interval_seconds,
         )
 
     def is_path_allowed(self, path: Path) -> bool:

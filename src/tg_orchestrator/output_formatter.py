@@ -12,6 +12,17 @@ def _short_title(title: str, limit: int = 64) -> str:
     return clean
 
 
+def _fmt_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    mins, secs = divmod(total, 60)
+    if mins < 60:
+        return f"{mins}m {secs}s" if secs else f"{mins}m"
+    hrs, rem_mins = divmod(mins, 60)
+    return f"{hrs}h {rem_mins}m" if rem_mins else f"{hrs}h"
+
+
 def _compact_list(label: str, items: list[str], limit: int = 6) -> list[str]:
     if not items:
         return []
@@ -35,8 +46,23 @@ def format_report(report: ProcessedReport) -> str:
     head_suffix = f" · {title}" if title else ""
 
     if report.kind == "running":
-        detail = f" ({report.tool_count} langkah)" if report.tool_count > 0 else ""
-        return f"⏳ {report.cli} lagi jalan{detail}{head_suffix}"
+        parts = [f"⏳ {report.cli} lagi jalan"]
+        if report.tool_count > 0:
+            parts.append(f"{report.tool_count} langkah")
+        if report.elapsed_seconds >= 1.0:
+            parts.append(_fmt_duration(report.elapsed_seconds))
+        if report.updated_at_label:
+            parts.append(report.updated_at_label)
+        header = " · ".join(parts)
+        return f"{header}\n{title}" if title else header
+
+    if report.kind == "stalled":
+        dur = _fmt_duration(report.stalled_seconds)
+        lines = [f"⚠️ {report.cli} belum ada progres {dur}"]
+        if title:
+            lines.append(f"Terakhir: {title}")
+        lines.append("Cek /status atau hentikan dengan /ctrl_c.")
+        return "\n".join(lines)
 
     if report.kind == "waiting":
         lines = [f"✋ {report.cli} butuh input"]
