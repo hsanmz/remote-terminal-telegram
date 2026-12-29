@@ -353,9 +353,10 @@ async def test_key_command_gives_feedback_and_delivery_backoff_stops_retry_storm
         await bot.remote.key_command(make_update(m_gen), action="esc")
         assert "di dalam tab" in m_gen.replies[0][0].lower()
 
-        # /esc inside valid topic confirms action immediately
+        # /esc inside valid topic confirms action immediately (including PTB partial(update, context) signature!)
+        from functools import partial
         m_tab = FakeMsg(10, "/esc")
-        await bot.remote.key_command(make_update(m_tab), action="esc")
+        await partial(bot.remote.key_command, action="esc")(make_update(m_tab), SimpleNamespace())
         assert "Escape" in m_tab.replies[0][0]
 
         # Delivery failure backoff abandons after max_retries=2

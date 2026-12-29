@@ -1180,10 +1180,21 @@ class OrchestratorBot:
                 await update.effective_message.reply_text(f"Already in {mode} mode.")
                 return
 
-            # If switching from one CLI to another, stop current foreground app first.
-            if topic.mode in CLI_MODES and mode in CLI_MODES and topic.mode != mode:
-                await self.tmux.send_ctrl_c(topic.tmux_session)
-                await asyncio.sleep(0.2)
+            # Switch CLI cleanly via respawn-pane in the live working directory
+            # so commands like /codex never get typed into a still-open AGY prompt.
+            if topic.mode in CLI_MODES and topic.mode != mode:
+                live_dir = await self.tmux.pane_path(topic.tmux_session) if hasattr(self.tmux, "pane_path") else ""
+                target_dir = live_dir if live_dir and Path(live_dir).is_dir() else topic.workdir
+                if hasattr(self.tmux, "respawn_pane"):
+                    rres = await self.tmux.respawn_pane(topic.tmux_session, target_dir)
+                    if not rres.ok:
+                        await self._reject(update, f"Failed to reset pane for {mode}: {rres.stderr or rres.stdout}")
+                        return
+                    topic.workdir = target_dir
+                    await asyncio.sleep(0.15)
+                else:
+                    await self.tmux.send_ctrl_c(topic.tmux_session)
+                    await asyncio.sleep(0.2)
 
             if mode in CLI_MODES:
                 bin_path = self._resolve_cli_bin(mode)
@@ -1204,15 +1215,17 @@ class OrchestratorBot:
             self._unsent_delta.pop(topic_id, None)
             self.observer.clear_topic(topic_id)
             self.processor.clear_topic(topic_id)
-            # Update topic name to reflect mode.
+            # Compute display name immediately; rename Telegram topic in background so replies stay instant.
             project_name = Path(topic.workdir).name or "project"
-            # Keep original base name from topic title if possible.
             base_name = topic.name.rsplit(" [", 1)[0] if " [" in topic.name else project_name
-            new_name = await self.topic_manager.rename_topic(topic_id, base_name, mode) if self.topic_manager else topic.name
-            topic.name = new_name
+            topic.name = f"{base_name} [{mode}]"
             await self.state.upsert_topic(topic)
 
         await update.effective_message.reply_text(f"Mode: {mode}")
+        if self.topic_manager is not None:
+            rename_task = asyncio.create_task(self.topic_manager.rename_topic(topic_id, base_name, mode))
+            self._capture_tasks.add(rename_task)
+            rename_task.add_done_callback(self._capture_tasks.discard)
         if topic.control_message_id is not None:
             await self.remote._show_remote(topic, f"Active CLI: {mode}")
         self._schedule_dashboard_refresh()
@@ -1293,6 +1306,8 @@ class OrchestratorBot:
                 return
             if text.strip().startswith("/"):
                 self.processor.expect_command(topic_id, text.strip())
+            elif topic.mode in CLI_MODES:
+                topic.status = "running"
             res = await self.tmux.send_text(topic.tmux_session, text, enter=True)
             topic.last_activity = utc_now()
             await self.state.upsert_topic(topic)
@@ -1302,6 +1317,11 @@ class OrchestratorBot:
         if not res.ok:
             await self._reject(update, f"Failed to send input: {res.stderr or res.stdout}")
             return
+        if not text.strip().startswith("/") and topic.mode in CLI_MODES:
+            # Immediate feedback bubble (updated in place by heartbeat & cleared on completion).
+            task = asyncio.create_task(self._upsert_status_message(topic_id, f"⏳ {topic.mode} lagi jalan…"))
+            self._capture_tasks.add(task)
+            task.add_done_callback(self._capture_tasks.discard)
         self._spawn_capture(topic_id, delay=0.25)
 
     async def unknown_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -241,7 +241,13 @@ class RemoteControl:
         self.bot._spawn_capture(topic.topic_id, delay=0.9)
         await self._show_remote(topic, note)
 
-    async def key_command(self, update: Update, action: str) -> None:
+    async def key_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE | None = None,
+        *,
+        action: str,
+    ) -> None:
         if not self.bot._is_authorized(update):
             return
         topic_id = self.bot._topic_id_from_update(update)
