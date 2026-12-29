@@ -49,6 +49,8 @@ class PickerCache:
     items: list[tuple[str, str]] = field(default_factory=list)
     pending: tuple[str, str] | None = None  # (command_to_run, description)
     note: str = ""
+    workdir: str = ""
+    meta: list[tuple[str, str, str]] = field(default_factory=list)  # (title, project, activity)
 
 
 class RemoteControl:
@@ -271,7 +273,38 @@ class RemoteControl:
         return " ".join(context.args).strip() if context.args else ""
 
     def _conversation_label(self, conv: Conversation) -> str:
-        return f"{conv.cli} | {conv.title} | {conv.project} | {conv.activity}"
+        if conv.project and conv.project != "Agy (global)":
+            short_dir = conv.project.rsplit("/", 1)[-1] or conv.project
+            return f"{conv.title} ({short_dir})"
+        return conv.title
+
+    def _resume_body_text(self, mode: str, cache: PickerCache) -> str:
+        total_pages = max(1, (len(cache.items) + PICKER_PAGE_SIZE - 1) // PICKER_PAGE_SIZE)
+        page = max(0, min(cache.page, total_pages - 1))
+        start = page * PICKER_PAGE_SIZE
+        lines = [f"<b>Resume · {html_escape(mode)}</b>"]
+        if cache.workdir:
+            lines.append(f"Dir: <code>{html_escape(cache.workdir)}</code>")
+        if cache.query:
+            lines.append(f"Filter: <code>{html_escape(cache.query)}</code>")
+        lines.append("")
+        meta_slice = cache.meta[start : start + PICKER_PAGE_SIZE]
+        for idx, (title, project, activity) in enumerate(meta_slice, start=start + 1):
+            short_title = title if len(title) <= 44 else title[:43].rstrip() + "…"
+            lines.append(f"{idx}. {html_escape(short_title)}")
+            detail_parts = []
+            if project:
+                detail_parts.append(f"📁 {project}")
+            if activity:
+                detail_parts.append(activity)
+            if detail_parts:
+                lines.append(f"   <i>{html_escape(' · '.join(detail_parts))}</i>")
+        lines.append("")
+        footer = f"Page {page + 1}/{total_pages} · {len(cache.items)} chat"
+        if mode == "AGY":
+            footer += " · Agy tidak mengekspos folder per chat"
+        lines.append(footer)
+        return "\n".join(lines)
 
     async def resume_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.bot._is_authorized(update):
@@ -311,17 +344,14 @@ class RemoteControl:
             await self._resume_fallback(topic, query, err)
             return
 
-        items = [(c.id, self._conversation_label(c)) for c in conversations]
+        items = [(c.id, f"{idx}. {self._conversation_label(c)}") for idx, c in enumerate(conversations, start=1)]
+        meta = [(c.title, c.project, c.activity) for c in conversations]
         nonce = self._new_nonce(topic)
-        cache = PickerCache(kind="resume", page=0, query=query, items=items)
+        cache = PickerCache(kind="resume", page=0, query=query, items=items, workdir=effective_dir, meta=meta)
         self._pickers[topic.topic_id] = cache
         await self.bot.state.upsert_topic(topic)
 
-        header = f"<b>Resume ({topic.mode})</b> | {html_escape(topic.name)}"
-        if query:
-            header += f"\nFilter: <code>{html_escape(query)}</code>"
-        header += f"\n{len(items)} conversation(s) from real CLI data."
-        text = self._picker_text(header, cache, items)
+        text = self._resume_body_text(topic.mode, cache)
         await self._render_control(
             topic,
             text,
@@ -363,7 +393,7 @@ class RemoteControl:
                 ),
             )
             return
-        await self._launch_command(topic, fallback_cmd, f"Launched {desc}. Remote keyboard ready.")
+        await self._launch_command(topic, fallback_cmd, f"Launched {desc}.")
 
     async def models_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.bot._is_authorized(update):
@@ -593,19 +623,17 @@ class RemoteControl:
                     return
                 cache.page = page
                 kind = "resume" if action.startswith("resume_") else "model"
-                header = (
-                    f"<b>{'Resume' if kind == 'resume' else 'Models'} ({topic.mode})</b> | "
-                    f"{html_escape(topic.name)}"
-                )
-                if cache.query:
-                    header += f"\nFilter: <code>{html_escape(cache.query)}</code>"
-                if kind == "model":
-                    header += f"\n{len(cache.items)} model(s) from real CLI data"
+                if kind == "resume":
+                    rendered_text = self._resume_body_text(topic.mode, cache)
                 else:
-                    header += f"\n{len(cache.items)} conversation(s) from real CLI data"
+                    header = f"<b>Models ({topic.mode})</b> | {html_escape(topic.name)}"
+                    if cache.query:
+                        header += f"\nFilter: <code>{html_escape(cache.query)}</code>"
+                    header += f"\n{len(cache.items)} model(s) from real CLI data"
+                    rendered_text = self._picker_text(header, cache, cache.items)
                 await self._render_control(
                     topic,
-                    self._picker_text(header, cache, cache.items),
+                    rendered_text,
                     build_picker_keyboard(
                         topic.topic_id,
                         topic.ui_nonce,

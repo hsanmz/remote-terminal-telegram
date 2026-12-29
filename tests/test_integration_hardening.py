@@ -491,11 +491,15 @@ async def test_resume_pagination_cancel_confirmation_and_double_click_race(tmp_p
         await bot.remote.resume_cmd(make_update(FakeMsg(10, "/resume")), context=SimpleNamespace(args=[]))
         nonce = (await bot.state.get_topic(10)).ui_nonce
         assert "Page 1/2" in bot._app.bot.sent[-1]["text"]
+        assert f"Dir: <code>{proj.resolve()}</code>" in bot._app.bot.sent[-1]["text"]
+        assert "1. Conv 0" in bot._app.bot.sent[-1]["text"]
+        assert "Agy tidak mengekspos folder per chat" in bot._app.bot.sent[-1]["text"]
 
         # Next page
         q_next = FakeCallbackQuery(encode_callback("resume_next", 10, nonce, "1"), thread_id=10)
         await bot.remote.callback_handler(make_cb_update(q_next), context=SimpleNamespace(args=None))
         assert "Page 2/2" in bot._app.bot.edits[-1]["text"]
+        assert f"Dir: <code>{proj.resolve()}</code>" in bot._app.bot.edits[-1]["text"]
 
         # Pick item 0 -> active CLI requires confirmation
         q_pick = FakeCallbackQuery(encode_callback("resume_pick", 10, nonce, "0"), thread_id=10)
