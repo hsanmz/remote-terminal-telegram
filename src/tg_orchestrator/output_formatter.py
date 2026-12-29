@@ -70,7 +70,7 @@ def format_report(report: ProcessedReport) -> str:
         if prompt:
             lines.append(prompt)
         lines.append("")
-        lines.append("Balas langsung · /esc · /enter · /ctrl_c")
+        lines.append("Balas langsung · /esc · /ctrl_c")
         return "\n".join(lines).strip()
 
     if report.kind == "interrupted":

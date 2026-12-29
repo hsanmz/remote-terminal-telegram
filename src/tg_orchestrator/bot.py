@@ -141,10 +141,6 @@ BOT_MENU_COMMANDS: list[BotCommand] = [
     BotCommand("models", "Ganti model CLI"),
     BotCommand("esc", "Kirim Escape"),
     BotCommand("ctrl_c", "Kirim Ctrl+C"),
-    BotCommand("enter", "Kirim Enter"),
-    BotCommand("up", "Panah atas"),
-    BotCommand("down", "Panah bawah"),
-    BotCommand("tab", "Kirim Tab"),
     BotCommand("status", "Info tab ini"),
     BotCommand("orphans", "Cek & bersihkan sesi yatim"),
     BotCommand("help", "Daftar perintah"),
@@ -867,7 +863,7 @@ class OrchestratorBot:
             "• /git — cek status &amp; diff read-only\n"
             "• /resume [cari] — lanjut sesi lama\n"
             "• /models [cari] — ganti model\n"
-            "• /esc · /ctrl_c · /enter · /up · /down · /tab\n\n"
+            "• /esc · /ctrl_c\n\n"
             "<b>Manajemen</b>\n"
             "• /status — info tab ini\n"
             "• /orphans — cek &amp; bersihkan sesi yatim\n\n"
