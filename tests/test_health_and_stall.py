@@ -48,15 +48,16 @@ def test_heartbeat_updates_elapsed_duration_and_stall_fires_once_per_stall():
     _, r2 = proc.process(_snap(1, running_txt, "h1"), now=31.0)
     assert r2 is not None and r2.kind == "running" and r2.replace_status is True
     msg_hb = format_report(r2)
-    assert "31s" in msg_hb
+    assert "31 detik" in msg_hb
     assert r2.updated_at_label in msg_hb
-    assert "build app" in msg_hb
+    assert "SEDANG BEKERJA" in msg_hb
 
     # t=121: unchanged snapshot >= 120s -> EXACTLY ONE stall warning (separate ping!)
     _, r_stall = proc.process(_snap(1, running_txt, "h1"), now=121.0)
     assert r_stall is not None and r_stall.kind == "stalled" and r_stall.replace_status is False
     msg_stall = format_report(r_stall)
-    assert msg_stall.startswith("⚠️ AGY belum ada progres 2m 1s")
+    assert msg_stall.startswith("<b>⚠️ BELUM ADA PROGRES</b>")
+    assert "2 menit 1 detik" in msg_stall
     assert "build app" in msg_stall
     assert "/ctrl_c" in msg_stall
 
@@ -72,10 +73,11 @@ def test_heartbeat_updates_elapsed_duration_and_stall_fires_once_per_stall():
 
 
 def test_format_duration_human_readable():
-    assert _fmt_duration(9) == "9s"
-    assert _fmt_duration(60) == "1m"
-    assert _fmt_duration(130) == "2m 10s"
-    assert _fmt_duration(3900) == "1h 5m"
+    assert _fmt_duration(9) == "9 detik"
+    assert _fmt_duration(16.6) == "16,6 detik"
+    assert _fmt_duration(60) == "1 menit"
+    assert _fmt_duration(130) == "2 menit 10 detik"
+    assert _fmt_duration(3900) == "1 jam 5 menit"
 
 
 def test_healthcheck_url_validation_and_redaction():

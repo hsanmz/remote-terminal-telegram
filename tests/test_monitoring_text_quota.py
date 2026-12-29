@@ -246,7 +246,7 @@ def test_running_to_completed_delivers_final_text_once(tmp_path: Path):
         await bot._monitor_tick(await bot.state.get_topic(10))
         final = [m for m in bot._app.bot.sent if "All 12 tests passed." in m["text"]]
         assert len(final) == 1
-        assert "✅ CODEX selesai" in final[0]["text"]
+        assert "IMPLEMENTASI SELESAI" in final[0]["text"]
         assert final[0]["message_thread_id"] == 10
         assert (await bot.state.get_topic(10)).last_event == "completed"
 
@@ -269,8 +269,8 @@ def test_approval_prompt_notifies_waiting_for_input(tmp_path: Path):
         state = await bot.state.get_topic(11)
         assert state.status == "waiting"
         assert state.last_event == "waiting_for_input"
-        assert any("butuh input" in m["text"] for m in bot._app.bot.sent)
-        assert not any("selesai" in m["text"] for m in bot._app.bot.sent)
+        assert any("MEMBUTUHKAN TINDAKAN" in m["text"] for m in bot._app.bot.sent)
+        assert not any("SELESAI" in m["text"] for m in bot._app.bot.sent)
 
     asyncio.run(scenario())
 
@@ -282,7 +282,7 @@ def test_unexpected_termination_reports_exit_once(tmp_path: Path):
         bot.tmux.exists = False
         await bot._monitor_tick(await bot.state.get_topic(12))
         await bot._monitor_tick(await bot.state.get_topic(12))
-        exits = [m for m in bot._app.bot.sent if "berakhir" in m["text"]]
+        exits = [m for m in bot._app.bot.sent if "SESI BERAKHIR" in m["text"]]
         assert len(exits) == 1
         assert (await bot.state.get_topic(12)).status == "exited"
 
@@ -314,7 +314,7 @@ def test_independent_session_monitoring_and_topic_isolation(tmp_path: Path):
         assert not any(m["message_thread_id"] == 22 and "Answer for topic 21" in m["text"] for m in sent)
         progress22 = [m for m in sent if m["message_thread_id"] == 22]
         assert len(progress22) <= 1  # concise, throttled progress update
-        assert all(m["text"].startswith("⏳") for m in progress22)
+        assert all("SEDANG BEKERJA" in m["text"] for m in progress22)
 
     asyncio.run(scenario())
 
@@ -444,6 +444,6 @@ def test_factor_progress_updates_do_not_flood(tmp_path: Path):
         await bot._monitor_tick(await bot.state.get_topic(51))
         await bot._monitor_tick(await bot.state.get_topic(51))
         assert len(bot._app.bot.sent) <= 1
-        assert all(m["text"].startswith("⏳") for m in bot._app.bot.sent)
+        assert all("SEDANG BEKERJA" in m["text"] for m in bot._app.bot.sent)
 
     asyncio.run(scenario())

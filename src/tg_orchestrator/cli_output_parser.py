@@ -204,6 +204,65 @@ def is_noise_line(line: str, mode: str = "") -> bool:
     return False
 
 
+# Internal reasoning narration markers (never forwarded to Telegram).
+REASONING_START_RE = re.compile(
+    r"^\s*(?:[•●▸▾►▼]\s*)?(?:thinking|considering|analyzing|planning|reporting|reasoning|reflecting|evaluating|"
+    r"let me think|thought for)\b",
+    re.IGNORECASE,
+)
+CODEX_TOOL_OUTPUT_RE = re.compile(r"^\s*[└├]\s+")
+CODEX_WORKED_DURATION_RE = re.compile(r"(?i)\bworked\s+for\s+((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s|\d+h\s*\d+m|\d+m)\b")
+OPENCODE_DURATION_RE = re.compile(r"[·•]\s*(\d+(?:\.\d+)?s)\s*(?:[·•]\s*\d+(?:\.\d+)?\s*tok/s)?\s*$", re.IGNORECASE)
+LOCATION_RE = re.compile(
+    r"(?:\\\\wsl\.localhost\\[^\s,;:)]+|~\/[^\s,;:)]+|\/(?:home|mnt|tmp|opt|var|srv|etc|usr)\/[^\s,;:)]+)"
+)
+TRACEBACK_FRAME_RE = re.compile(r'^\s*File\s+"([^"]+)",\s*line\s+(\d+)')
+EXC_FINAL_LINE_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Exit):\s+.+$")
+POWERSHELL_NOISE_RE = re.compile(r"^\s*\+?\s*(?:CategoryInfo|FullyQualifiedErrorId|At line:|~~~~)", re.IGNORECASE)
+
+
+def _parse_duration_seconds(raw: str) -> float:
+    total = 0.0
+    m_h = re.search(r"(\d+(?:\.\d+)?)\s*h", raw, re.I)
+    m_m = re.search(r"(\d+(?:\.\d+)?)\s*m", raw, re.I)
+    m_s = re.search(r"(\d+(?:\.\d+)?)\s*s", raw, re.I)
+    if m_h:
+        total += float(m_h.group(1)) * 3600.0
+    if m_m:
+        total += float(m_m.group(1)) * 60.0
+    if m_s:
+        total += float(m_s.group(1))
+    return total
+
+
+def _extract_locations(text: str) -> list[str]:
+    out: list[str] = []
+    # Rejoin a Windows/WSL path split cleanly across a soft line wrap (`...\n    test.`).
+    joined = re.sub(r"(\\[ \t]*)\n\s*", r"\\", text or "")
+    for m in LOCATION_RE.finditer(joined):
+        loc = m.group(0).rstrip(".,;:)'\"")
+        if loc and "--conversation" not in loc and "--session" not in loc:
+            out.append(loc)
+    return _dedupe_keep_order(out)[:4]
+
+
+def _summarize_error(lines: list[str], fallback_errors: list[str]) -> str:
+    """Extract a concise human-readable root cause without dumping long stack traces."""
+    filtered = [l.strip() for l in lines if l.strip() and not POWERSHELL_NOISE_RE.match(l)]
+    for line in reversed(filtered):
+        if EXC_FINAL_LINE_RE.match(line):
+            frames = [TRACEBACK_FRAME_RE.match(l) for l in filtered]
+            last_frame = next((m for m in reversed(frames) if m), None)
+            if last_frame:
+                return f"{line} ({Path(last_frame.group(1)).name}:{last_frame.group(2)})"
+            return line
+    for err in fallback_errors:
+        es = err.strip()
+        if es and not POWERSHELL_NOISE_RE.match(es) and not es.lower().startswith("traceback (most recent"):
+            return es[:300]
+    return ""
+
+
 @dataclass(slots=True)
 class ParsedTurn:
     cli: str
@@ -219,6 +278,9 @@ class ParsedTurn:
     test_results: list[str] = field(default_factory=list)
     build_results: list[str] = field(default_factory=list)
     changed_files: list[str] = field(default_factory=list)
+    locations: list[str] = field(default_factory=list)
+    duration_seconds: float = 0.0
+    error_summary: str = ""
     suppressed_noise_count: int = 0
     structured_source: bool = False
     note: str = ""
@@ -419,20 +481,54 @@ def _parse_cli_tui(
     assistant_lines: list[str] = []
     seen_tool_or_thought = False
     has_idle_prompt = False
+    in_thought_block = False
+    in_tool_output = False
+    last_marker_was_tool = False
 
     for line in content_lines:
         stripped = line.strip()
         if not stripped:
+            in_thought_block = False
+            in_tool_output = False
             if assistant_lines and assistant_lines[-1] != "":
                 assistant_lines.append("")
             continue
+
+        # Capture verified Codex duration lines (`Worked for 2m 14s`) without leaking them as prose.
+        wdm = CODEX_WORKED_DURATION_RE.search(stripped)
+        if wdm:
+            turn.duration_seconds = _parse_duration_seconds(wdm.group(1))
+            turn.suppressed_noise_count += 1
+            continue
+
+        # Skip Codex tool stdout preview lines (`└ ...`) immediately after `• Ran`.
+        if in_tool_output and (CODEX_TOOL_OUTPUT_RE.match(line) or line.startswith("    ")):
+            turn.suppressed_noise_count += 1
+            continue
+        if in_tool_output and not CODEX_TOOL_OUTPUT_RE.match(line):
+            in_tool_output = False
 
         # Tool call markers (never treated as final assistant answer).
         tm = AGY_TOOL_RE.match(line)
         if tm:
             seen_tool_or_thought = True
+            in_thought_block = False
+            in_tool_output = True
+            last_marker_was_tool = True
             tool_label = re.sub(r"\s*\(ctrl\+o to expand\)\s*$", "", f"{tm.group(1)}{tm.group(2)}", flags=re.I).strip()
             turn.tool_calls.append(tool_label)
+            continue
+
+        # Internal multi-line reasoning blocks (`▸ Thought ...`, `• Considering ...`, etc.).
+        if AGY_THOUGHT_RE.match(stripped) or (
+            REASONING_START_RE.match(stripped) and stripped.startswith(("•", "●", "▸", "▾", "►", "▼"))
+        ):
+            seen_tool_or_thought = True
+            in_thought_block = True
+            turn.suppressed_noise_count += 1
+            continue
+        if in_thought_block:
+            turn.suppressed_noise_count += 1
             continue
 
         # Check idle prompt footer (signals end of current turn).
@@ -448,21 +544,26 @@ def _parse_cli_tui(
         if is_noise_line(line, mode):
             if AGY_THOUGHT_RE.match(stripped):
                 seen_tool_or_thought = True
+                in_thought_block = True
             turn.suppressed_noise_count += 1
             continue
 
-        # Keep meaningful lines (deduplicate consecutive identical lines from redraws).
-        if assistant_lines and assistant_lines[-1] == line.rstrip():
+        # Drop stray CLI launch command echoes or internal antislop narration.
+        if stripped.startswith("/") and ("--conversation" in stripped or "--session" in stripped):
             turn.suppressed_noise_count += 1
             continue
-        # Drop stray CLI launch command echoes like `/home/.../agy --conversation ...`
-        if stripped.startswith("/") and ("--conversation" in stripped or "--session" in stripped):
+        if "antislop" in stripped.lower() or stripped.lower().startswith("the user asked me to"):
             turn.suppressed_noise_count += 1
             continue
         # Drop single-line cwd banner right after logo (e.g. `/mnt/c/...` before any prompt)
         if last_prompt_idx < 0 and not seen_tool_or_thought and stripped.startswith("/") and " " not in stripped:
             turn.suppressed_noise_count += 1
             continue
+        # Keep meaningful lines (deduplicate consecutive identical lines from redraws).
+        if assistant_lines and assistant_lines[-1] == line.rstrip():
+            turn.suppressed_noise_count += 1
+            continue
+        last_marker_was_tool = False
         assistant_lines.append(line.rstrip())
 
     assistant_lines = _trim_blank_edges(assistant_lines)
@@ -475,6 +576,10 @@ def _parse_cli_tui(
         for fm in CHANGED_FILE_RE.finditer(tc):
             turn.changed_files.append(fm.group(1))
     turn.changed_files = _dedupe_keep_order(turn.changed_files)
+    if clean_assistant:
+        turn.locations = _extract_locations(clean_assistant)
+    if turn.errors:
+        turn.error_summary = _summarize_error(assistant_lines or non_empty[-12:], turn.errors)
 
     # Check approval/permission prompt first on noise-stripped lines (never banners or box lines).
     filtered_tail_lines = [l for l in non_empty[-12:] if not is_noise_line(l, mode)]
@@ -515,6 +620,11 @@ def _parse_cli_tui(
         else:
             if FAILED_RE.search("\n".join(non_empty[-8:])) or turn.errors:
                 turn.state = "failed"
+                if not turn.error_summary:
+                    turn.error_summary = _summarize_error(non_empty[-12:], turn.errors)
+            elif last_marker_was_tool and turn.tool_calls:
+                # Anti-premature-completion: tool just ran with no final answer yet.
+                turn.state = "running"
             else:
                 turn.state = "idle" if last_prompt_idx < 0 else ("completed" if previous_status == "running" else "idle")
         return turn
@@ -591,11 +701,14 @@ def parse_shell_output(
         return turn
     if FAILED_RE.search("\n".join(filtered[-8:])) or (turn.errors and last_prompt_idx > cmd_start_idx):
         turn.state = "failed"
-        turn.assistant_final = body
+        turn.error_summary = _summarize_error(filtered, turn.errors)
+        turn.assistant_final = turn.error_summary or body
         return turn
     if last_prompt_idx > cmd_start_idx and cmd_start_idx >= 0:
         turn.state = "completed" if body else "idle"
         turn.assistant_final = body
+        if body:
+            turn.locations = _extract_locations(body)
         return turn
     if body:
         turn.assistant_final = body
@@ -710,6 +823,9 @@ def parse_opencode_output(
         if OPENCODE_STATS_RE.match(stripped):
             has_stats_line = True
             last_stats_idx = i
+            dm = OPENCODE_DURATION_RE.search(stripped)
+            if dm:
+                turn.duration_seconds = _parse_duration_seconds(dm.group(1))
             turn.suppressed_noise_count += 1
             continue
         if OPENCODE_FOOTER_MODE_RE.match(stripped) or OPENCODE_IDLE_LINE_RE.search(stripped):
@@ -738,8 +854,8 @@ def parse_opencode_output(
                 last_thought_or_tool_idx = i
                 turn.suppressed_noise_count += 1
                 continue
-            # Deeply indented `┃` (4+ spaces) is OpenCode's internal thought block.
-            if indent_len >= 4:
+            # Deeply indented `┃` (4+ spaces) or reasoning narration header is internal thought block.
+            if indent_len >= 4 or REASONING_START_RE.match(inner):
                 last_thought_or_tool_idx = i
                 turn.suppressed_noise_count += 1
                 continue
@@ -792,7 +908,10 @@ def parse_opencode_output(
 
     if has_stats_line and final_text:
         turn.assistant_final = final_text
+        turn.locations = _extract_locations(final_text)
         _extract_evidence(final_text.splitlines(), turn)
+        if turn.errors:
+            turn.error_summary = _summarize_error(final_text.splitlines(), turn.errors)
         # Only mark failed when the assistant's own final answer reports failure.
         if re.search(r"(?i)(^gagal\b|command failed|traceback \(most recent|no such directory)", final_text):
             turn.state = "failed"

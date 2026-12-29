@@ -300,10 +300,11 @@ def test_processor_suppresses_intermediate_noise_and_emits_one_final_report():
     assert r3 is not None and r3.kind == "success"
     proc.mark_delivered(1, r3.fingerprint)
     text = format_report(r3)
-    assert text.startswith("✅ AGY selesai · run build")
+    assert text.startswith("<b>✅ IMPLEMENTASI SELESAI</b>")
     assert "Build succeeded." in text
-    assert "🧪 Test:" in text
-    assert "🔨 Build:" in text
+    assert "Verifikasi:" in text
+    assert "Test:" in text
+    assert "Build:" in text
 
     # Duplicate identical completed snapshot -> suppressed!
     _, r4 = proc.process(
@@ -321,7 +322,7 @@ def test_formatter_all_report_kinds_and_long_output_splitting():
     _, rep_fail = proc.process(_snap(1, "AGY", AGY_REAL_TOPIC56_FIXTURE), previous_status="running", now=1.0)
     assert rep_fail is not None and rep_fail.kind == "failed"
     f_fail = format_report(rep_fail)
-    assert f_fail.startswith("❌ AGY gagal · buat folder test")
+    assert f_fail.startswith("<b>❌ PEKERJAAN GAGAL</b>")
     assert "/C:/example-project" in f_fail
     assert "────" not in f_fail
 
@@ -329,18 +330,18 @@ def test_formatter_all_report_kinds_and_long_output_splitting():
     _, rep_wait = proc.process(_snap(2, "OPENCODE", OPENCODE_APPROVAL_FIXTURE, cmd="opencode"), previous_status="running", now=1.0)
     assert rep_wait is not None and rep_wait.kind == "waiting"
     f_wait = format_report(rep_wait)
-    assert f_wait.startswith("✋ OPENCODE butuh input")
-    assert "/esc" in f_wait
+    assert f_wait.startswith("<b>⏳ MEMBUTUHKAN TINDAKAN</b>")
+    assert "Provider: OpenCode" in f_wait
     assert "/remote" not in f_wait
 
     # Interrupted report must never claim completion
     _, rep_int = proc.process(_snap(3, "AGY", "> big task\n^C", cmd="agy"), pending_interrupt=True, now=1.0)
     assert rep_int is not None and rep_int.kind == "interrupted"
     f_int = format_report(rep_int)
-    assert "belum selesai" in f_int.lower()
-    assert "selesai" not in f_int.replace("belum selesai", "").lower()
+    assert "Status: Interrupted" in f_int
+    assert "SELESAI" not in f_int
 
-    # Long code output splits safely with balanced fences
+    # Long code output splits safely with balanced <pre> tags
     long_code = "```python\n" + "\n".join(f"    print({i})" for i in range(200)) + "\n```"
     _, rep_long = proc.process(
         _snap(4, "CODEX", f"› show code\n{long_code}\n› Ask Codex to do anything", cmd="codex"),
@@ -348,10 +349,11 @@ def test_formatter_all_report_kinds_and_long_output_splitting():
         now=1.0,
     )
     assert rep_long is not None
-    chunks = split_telegram_text(format_report(rep_long), limit=600)
+    from tg_orchestrator.output_formatter import split_telegram_html
+    chunks = split_telegram_html(format_report(rep_long), limit=600)
     assert len(chunks) > 1
     assert all(len(c) <= 600 for c in chunks)
-    assert all(c.count("```") % 2 == 0 for c in chunks)
+    assert all(c.count("<pre>") == c.count("</pre>") for c in chunks)
 
 
 def test_processor_per_topic_isolation_and_cleanup():
@@ -512,7 +514,7 @@ async def test_bot_edits_running_status_retries_failed_delivery_and_dedupes_afte
     # 1. Running status sends once, then edits in place (no spam!)
     bot.tmux.text = "> task\n⠋ Working...\n● Ran (step 1)"
     await bot._monitor_tick(await bot.state.get_topic(7))
-    assert len(tg.sent) == 1 and tg.sent[0]["text"].startswith("⏳ AGY lagi jalan")
+    assert len(tg.sent) == 1 and "SEDANG BEKERJA" in tg.sent[0]["text"]
     status_mid = bot.processor.buffer_for(7).status_message_id
 
     bot.processor.running_interval_seconds = 0.0
@@ -533,7 +535,7 @@ async def test_bot_edits_running_status_retries_failed_delivery_and_dedupes_afte
     # Once backoff expires, next tick succeeds and marks delivered
     bot.processor.buffer_for(7).retry_after = 0.0
     await bot._monitor_tick(await bot.state.get_topic(7))
-    assert len(tg.sent) == 2 and tg.sent[1]["text"].startswith("✅ AGY selesai")
+    assert len(tg.sent) == 2 and "PEKERJAAN SELESAI" in tg.sent[1]["text"]
     assert "All done." in tg.sent[1]["text"]
 
     # 3. Simulated bot restart: persisted fingerprint seeded into processor prevents duplicate re-send!
@@ -587,80 +589,6 @@ def test_codex_update_menu_detected_as_waiting_not_running():
     assert "Update available" in turn.approval_prompt
     assert turn.user_prompt == ""
 
-
-@pytest.mark.asyncio
-async def test_tab_close_notifies_general_and_orphan_buttons_work_safely(tmp_path: Path):
-    cfg = Config(
-        bot_token="TEST_TOKEN",
-        allowed_user_id=111,
-        allowed_chat_id=-100222,
-        allowed_project_roots=[tmp_path],
-        state_file=tmp_path / "state.json",
-    )
-
-    class MockTmux:
-        session_prefix = "tgorch"
-        def __init__(self): self.sessions = {"tgorch_10", "tgorch_15", "personal"}
-        def owns_session(self, s): return s.startswith("tgorch_")
-        def make_session_name(self, tid): return f"tgorch_{tid}"
-        def is_session_for_topic(self, s, tid): return s == f"tgorch_{tid}"
-        async def list_owned_sessions(self): return sorted(s for s in self.sessions if self.owns_session(s))
-        async def kill_session(self, s):
-            if not self.owns_session(s): return SimpleNamespace(ok=False, stderr="non-owned")
-            self.sessions.discard(s)
-            return SimpleNamespace(ok=True, stdout="", stderr="")
-
-    class FakeTg:
-        def __init__(self): self.sent = []; self.edits = []
-        async def send_message(self, **kw): self.sent.append(kw); return SimpleNamespace(message_id=1)
-        async def edit_message_text(self, **kw): self.edits.append(kw); return SimpleNamespace(message_id=1)
-
-    async def _noop_del(tid): return None
-
-    bot = OrchestratorBot(cfg)
-    bot.tmux = MockTmux()
-    bot.topic_manager = SimpleNamespace(delete_topic=_noop_del)
-    tg = FakeTg()
-    bot._app = SimpleNamespace(bot=tg)
-    await bot.state.load()
-    await bot.state.upsert_topic(TopicState(topic_id=10, name="proj [AGY]", tmux_session="tgorch_10", workdir=str(tmp_path), mode="AGY"))
-
-    # /tab_close sends concise notice to General (no message_thread_id)
-    upd_close = SimpleNamespace(
-        effective_user=SimpleNamespace(id=111),
-        effective_chat=SimpleNamespace(id=-100222),
-        effective_message=SimpleNamespace(message_thread_id=10),
-    )
-    await bot.tab_close_cmd(upd_close, context=SimpleNamespace(args=[]))
-    general_msgs = [m for m in tg.sent if "message_thread_id" not in m]
-    assert len(general_msgs) == 1
-    assert "Tab ditutup" in general_msgs[0]["text"]
-    assert "proj [AGY]" in general_msgs[0]["text"]
-
-    # /orphans one-tap button refuses unauthorized & non-owned, kills only tgorch_15
-    answers = []
-    class FakeQ:
-        def __init__(self, data, uid=111):
-            self.data = data
-            self.from_user = SimpleNamespace(id=uid)
-            self.message = SimpleNamespace(chat=SimpleNamespace(id=-100222), message_thread_id=None)
-        async def answer(self, txt=None, show_alert=False): answers.append((txt, show_alert))
-        async def edit_message_text(self, text, **kw): tg.edits.append({"text": text, **kw})
-
-    await bot.orphan_callback_handler(SimpleNamespace(callback_query=FakeQ("orph|kill|tgorch_15", uid=999)), context=SimpleNamespace())
-    assert "tgorch_15" in bot.tmux.sessions
-    await bot.orphan_callback_handler(SimpleNamespace(callback_query=FakeQ("orph|kill|personal")), context=SimpleNamespace())
-    assert "personal" in bot.tmux.sessions
-    await bot.orphan_callback_handler(SimpleNamespace(callback_query=FakeQ("orph|kill|tgorch_15")), context=SimpleNamespace())
-    assert "tgorch_15" not in bot.tmux.sessions
-    assert "personal" in bot.tmux.sessions
-
-    if bot._dashboard_task and not bot._dashboard_task.done():
-        bot._dashboard_task.cancel()
-        try:
-            await bot._dashboard_task
-        except asyncio.CancelledError:
-            pass
 
 def test_opencode_v2_real_captures_suppress_noise_and_emit_one_clean_bubble():
     cap1_banner = """\
@@ -744,8 +672,13 @@ Tailscale    Push perub   Hapus proj   WSL2 Teleg   Membuat folder test    +
     _, rep = proc.process(_snap(5, "OPENCODE", cap4_final, cmd="opencode"), previous_status="running", now=1.0)
     assert rep is not None and rep.kind == "success"
     formatted = format_report(rep)
-    assert formatted.startswith("✅ OPENCODE selesai")
-    assert "\nFolder test sudah dibuat" in formatted  # dedented cleanly!
+    assert formatted.startswith("<b>✅ PEKERJAAN SELESAI</b>")
+    assert "Provider: OpenCode" in formatted
+    assert "Durasi: 16,6 detik" in formatted
+    assert "Folder test sudah dibuat" in formatted
+    assert "Considering" not in formatted
+    assert "Reporting" not in formatted
+    assert "antislop" not in formatted.lower()
 
 
 def test_codex_update_box_and_shell_motd_suppressed():

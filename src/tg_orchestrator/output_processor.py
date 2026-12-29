@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -15,7 +16,10 @@ def _clock_label() -> str:
 
 
 def _fp(kind: str, cli: str, prompt: str, body: str, errors: list[str]) -> str:
-    payload = "|".join([kind, cli, prompt.strip(), body.strip(), "\n".join(errors)])
+    # Fingerprint on semantic outcome (kind/cli/body/errors) so a prompt scrolling
+    # off-screen after reset_turn() never causes duplicate final delivery.
+    key_body = body.strip() or prompt.strip()
+    payload = "|".join([kind, cli, key_body, "\n".join(errors)])
     return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
@@ -57,6 +61,12 @@ class ProcessedReport:
     elapsed_seconds: float = 0.0
     stalled_seconds: float = 0.0
     updated_at_label: str = ""
+    project: str = ""
+    locations: list[str] = field(default_factory=list)
+    error_summary: str = ""
+    duration_seconds: float = 0.0
+    is_implementation: bool = False
+    verified: bool = False
 
 
 @dataclass(slots=True)
@@ -175,9 +185,12 @@ class OutputProcessor:
         known_cli_running: bool = True,
         now: float = 0.0,
         stable_required: int = 1,
+        project: str = "",
     ) -> tuple[ParsedTurn, ProcessedReport | None]:
         """Interpret a snapshot and return (parsed_turn, optional_report_to_send)."""
         buf = self.buffer_for(snapshot.topic_id)
+        if not project and snapshot.pane_path:
+            project = snapshot.pane_path.rstrip("/").rsplit("/", 1)[-1]
         turn = parse_cli_output(
             snapshot.mode,
             snapshot.clean_text,
@@ -218,6 +231,7 @@ class OutputProcessor:
                 approval_prompt=body,
                 fingerprint=fp,
                 workdir=snapshot.pane_path,
+                project=project,
             )
 
         if turn.state == "running":
@@ -253,6 +267,7 @@ class OutputProcessor:
                     elapsed_seconds=elapsed,
                     stalled_seconds=stalled_for,
                     updated_at_label=_clock_label(),
+                    project=project,
                 )
 
             rfp = _fp("running", turn.cli, buf.current_prompt, str(len(buf.tool_calls)), [])
@@ -280,6 +295,7 @@ class OutputProcessor:
                 replace_status=True,
                 elapsed_seconds=elapsed,
                 updated_at_label=_clock_label(),
+                project=project,
             )
 
         if turn.state == "interrupted":
@@ -310,6 +326,9 @@ class OutputProcessor:
             if fp == buf.last_delivered_fingerprint:
                 buf.reset_turn()
                 return turn, None
+            eff_duration = turn.duration_seconds or (
+                max(0.0, now - buf.running_started_at) if buf.running_started_at >= 0.0 else 0.0
+            )
             report = ProcessedReport(
                 kind="failed",
                 cli=turn.cli,
@@ -323,6 +342,10 @@ class OutputProcessor:
                 tool_count=len(buf.tool_calls),
                 fingerprint=fp,
                 workdir=snapshot.pane_path,
+                project=project,
+                locations=list(turn.locations),
+                error_summary=turn.error_summary,
+                duration_seconds=eff_duration,
             )
             buf.reset_turn()
             return turn, report
@@ -358,6 +381,15 @@ class OutputProcessor:
                 return turn, None
             if buf.retry_after > now:
                 return turn, None
+            eff_duration = turn.duration_seconds or (
+                max(0.0, now - buf.running_started_at) if buf.running_started_at >= 0.0 else 0.0
+            )
+            is_impl = bool(buf.changed_files or buf.test_results or buf.build_results)
+            is_verified = bool(
+                buf.test_results
+                or buf.build_results
+                or re.search(r"(?i)(berhasil|sudah dibuat|sudah dihapus|terverifikasi|passed|succeeded)", body)
+            )
             report = ProcessedReport(
                 kind="success",
                 cli=turn.cli,
@@ -372,6 +404,11 @@ class OutputProcessor:
                 fingerprint=fp,
                 workdir=snapshot.pane_path,
                 modal_hint=is_modal,
+                project=project,
+                locations=list(turn.locations),
+                duration_seconds=eff_duration,
+                is_implementation=is_impl,
+                verified=is_verified,
             )
             buf.awaiting_command = ""
             buf.reset_turn()

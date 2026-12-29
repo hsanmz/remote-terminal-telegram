@@ -37,7 +37,7 @@ from .lifecycle import (
     is_topic_thread_not_found_error,
 )
 from .monitor import is_cli_command
-from .output_formatter import format_report
+from .output_formatter import format_report, split_telegram_html, strip_html_tags
 from .output_processor import OutputProcessor, ProcessedReport
 from .output_text import clean_terminal_text, meaningful_delta, split_telegram_text
 from .quota import QuotaManager
@@ -398,8 +398,43 @@ class OrchestratorBot:
                 all_ok = False
         return all_ok
 
-    async def _upsert_status_message(self, topic_id: int, text: str) -> bool:
-        """Edit a single transient [Running] status message instead of spamming chat."""
+    async def _send_topic_notification(self, topic_id: int, html_text: str) -> bool:
+        """Deliver a processed HTML notification safely with plain-text fallback."""
+        if self._app is None:
+            return False
+        if not html_text.strip():
+            return True
+        all_ok = True
+        for chunk in split_telegram_html(html_text, max(100, self.config.output_max_chars)):
+            try:
+                await self._app.bot.send_message(
+                    chat_id=self.config.allowed_chat_id,
+                    message_thread_id=topic_id,
+                    text=chunk,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            except TelegramError as exc:
+                if is_topic_thread_not_found_error(exc):
+                    await self._mark_topic_missing_suspected(topic_id, str(exc))
+                    return False
+                if "can't parse entities" in str(exc).lower():
+                    try:
+                        await self._app.bot.send_message(
+                            chat_id=self.config.allowed_chat_id,
+                            message_thread_id=topic_id,
+                            text=strip_html_tags(chunk),
+                            disable_web_page_preview=True,
+                        )
+                        continue
+                    except TelegramError:
+                        pass
+                logger.warning("Failed to send notification to topic %s: %s", topic_id, exc)
+                all_ok = False
+        return all_ok
+
+    async def _upsert_status_message(self, topic_id: int, text: str, *, parse_mode: str | None = ParseMode.HTML) -> bool:
+        """Edit a single transient running status bubble instead of spamming chat."""
         if self._app is None:
             return False
         buf = self.processor.buffer_for(topic_id)
@@ -409,6 +444,7 @@ class OrchestratorBot:
                     chat_id=self.config.allowed_chat_id,
                     message_id=buf.status_message_id,
                     text=text,
+                    parse_mode=parse_mode,
                     disable_web_page_preview=True,
                 )
                 return True
@@ -424,6 +460,7 @@ class OrchestratorBot:
                 chat_id=self.config.allowed_chat_id,
                 message_thread_id=topic_id,
                 text=text,
+                parse_mode=parse_mode,
                 disable_web_page_preview=True,
             )
             buf.status_message_id = getattr(msg, "message_id", None)
@@ -545,6 +582,7 @@ class OrchestratorBot:
                     chat_id=self.config.allowed_chat_id,
                     message_thread_id=tid,
                     text=formatted,
+                    parse_mode=ParseMode.HTML,
                     reply_markup=self._build_approval_keyboard(tid, nonce),
                     disable_web_page_preview=True,
                 )
@@ -557,7 +595,7 @@ class OrchestratorBot:
                     logger.warning("Failed to send waiting prompt to topic %s: %s", tid, exc)
                     self.processor.record_delivery_failure(tid, report.fingerprint, asyncio.get_event_loop().time())
                 return False
-        ok = await self._send_topic_message(tid, formatted)
+        ok = await self._send_topic_notification(tid, formatted)
         if ok:
             self.processor.mark_delivered(tid, report.fingerprint)
             if report.kind in {"success", "failed", "interrupted", "exited"}:
@@ -685,6 +723,7 @@ class OrchestratorBot:
         self._pending_interrupt.discard(tid)
 
         # Layer 2 & 3: CLI-aware parsing + buffering + deduplication.
+        project_name = Path(snapshot.pane_path or topic.workdir).name or ""
         turn, report = self.processor.process(
             snapshot,
             previous_status=topic.status,
@@ -692,6 +731,7 @@ class OrchestratorBot:
             known_cli_running=topic.cli_seen,
             now=asyncio.get_event_loop().time(),
             stable_required=1,
+            project=project_name,
         )
 
         # Map semantic turn state to persisted dashboard status.
@@ -1434,8 +1474,10 @@ class OrchestratorBot:
             await self._reject(update, f"Failed to send input: {res.stderr or res.stdout}")
             return
         if not text.strip().startswith("/") and topic.mode in CLI_MODES:
-            # Immediate feedback bubble (updated in place by heartbeat & cleared on completion).
-            task = asyncio.create_task(self._upsert_status_message(topic_id, f"⏳ {topic.mode} lagi jalan…"))
+            # Immediate feedback bubble (updated in place by heartbeat & deleted on completion).
+            proj_name = Path(topic.workdir).name or ""
+            ack_html = format_report(ProcessedReport(kind="running", cli=topic.mode, project=proj_name))
+            task = asyncio.create_task(self._upsert_status_message(topic_id, ack_html))
             self._capture_tasks.add(task)
             task.add_done_callback(self._capture_tasks.discard)
         self._spawn_capture(topic_id, delay=0.25)

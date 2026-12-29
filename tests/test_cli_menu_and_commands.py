@@ -311,7 +311,7 @@ def test_real_agy_usage_modal_panel_extracted_cleanly():
     _, report = proc.process(snap, previous_status="waiting", now=1.0)
     assert report is not None and report.modal_hint is True
     formatted = format_report(report)
-    assert formatted.startswith("📋 AGY · /context")
+    assert formatted.startswith("<b>📋 Agy · <code>/context</code></b>")
     assert "93.69%" in formatted
     assert "███" not in formatted
     assert "Account:" not in formatted
