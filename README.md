@@ -48,10 +48,11 @@ Forwarding raw `tmux capture-pane` text directly into Telegram breaks down quick
 ## ✨ Features
 
 - **Strict 1:1 Isolation** — One Telegram Forum Topic = one owned `tmux` session (`tgorch_<topic_id>`), with per-topic locks, buffers, and watchers.
-- **4-Layer Output Pipeline** — Suppresses spinners, TUI redraws, startup logos, thought indicators, box borders, and `Auto mode: ... auto-approved` banners while preserving actual errors, code blocks, test/build results, and verified file edits.
-- **Native CLI Integration** — Real `/resume` and `/models` pickers backed by local CLI data (pagination, filter, cancel, restart confirmation) plus live `tmux` `pane_current_path` tracking so resumed sessions stay in the right directory.
-- **Auto `/` Menu & `/cli` Shortcuts** — Automatically registers bot commands per chat via `set_my_commands`, strips `@botname` mentions on forwarded commands, and exposes verified native slash commands for **Agy** and **Codex**.
-- **Direct Quota & Modal Handling** — Fetches full Agy quota via `agy usage --json` without opening a blocking modal in `tmux`; extracts interactive CLI modal panels cleanly and prevents countdown timer loops.
+- **Unified HTML Notification Standard** — All four providers (**OpenCode**, **Agy**, **Codex**, **Shell**) emit one consistent Telegram HTML notification format (`PEKERJAAN SELESAI`, `IMPLEMENTASI SELESAI`, `PEKERJAAN GAGAL`, `MEMBUTUHKAN TINDAKAN`, `SEDANG BEKERJA`, `BELUM ADA PROGRES`, `PEKERJAAN DIHENTIKAN`) with automatic plain-text fallback on entity errors.
+- **4-Layer Output Pipeline** — Dedicated adapters suppress spinners, TUI redraws, startup logos, OpenCode v2 `┃` chrome/thought blocks, Codex update boxes, Ubuntu MOTD lines, Agy `▸ Thought` blocks, and `Auto mode: ... auto-approved` banners while preserving actual errors, code blocks, durations, test/build results, and verified file edits.
+- **Native CLI Integration** — Real `/resume` and `/models` pickers backed by local CLI data (fresh bottom bubbles, pagination, filter, cancel, restart confirmation) showing target & per-conversation directories plus live `tmux` `pane_current_path` tracking so resumed sessions stay in the right directory.
+- **Auto `/` Menu & `/cli` Shortcuts** — Automatically registers 16 clean bot commands per chat via `set_my_commands`, strips `@botname` mentions on forwarded commands, and exposes verified native slash commands for **Agy** and **Codex**.
+- **Direct Quota & Modal Handling** — Fetches full Agy quota via `agy usage --json` without opening a blocking modal in `tmux`; detects Codex startup update menus (`enter continue · esc skip`) as `waiting` with inline controls; prevents countdown timer loops.
 - **Native Topic Lifecycle Sync** — Handles `forum_topic_closed`, `forum_topic_reopened`, and `forum_topic_edited`, plus `/orphans` auditing with one-tap cleanup buttons and General-room deletion notifications.
 - **Safe Local CI/CD Deploy** — `scripts/deploy.sh` runs `compileall` + `pytest`, backs up `state.json`, restarts *only* `tg-orchestrator` (preserving all active `tgorch_*` sessions), verifies startup health, and rolls back `state.json` on failure.
 
@@ -80,16 +81,16 @@ flowchart LR
     end
 
     Sessions -->|capture-pane -p| L1
-    L4 -->|Plain text / split <= 3500 chars| TG
+    L4 -->|HTML + fallback / split <= 3500 chars| TG
     BOT <-->|Atomic JSON writes| STATE[("state.json")]
 ```
 
 | Layer | Module | Responsibility |
 | --- | --- | --- |
 | Observation | `terminal_observer.py` | Captures pane text, `pane_current_command`, and `pane_current_path`; tracks consecutive identical snapshot hashes. Never sends directly to Telegram. |
-| Parsing | `cli_output_parser.py` | Dedicated adapters for `AGY` (official JSON/`stream-json` + TUI), `CODEX`, `OPENCODE`, and `SHELL`. Validates working directories and extracts verified evidence only. |
-| Processing | `output_processor.py` | Per-topic turn accumulation, SHA-256 deduplication, modal panel lock (ignores ticking timers), delivery retry backoff, and restart seeding. |
-| Formatting | `output_formatter.py` | Emits crisp, plain-text Telegram bubbles with balanced code fences — no decorative borders, no fabricated summaries. |
+| Parsing | `cli_output_parser.py` | Dedicated adapters for `AGY` (official JSON/`stream-json` + TUI), `CODEX` (update boxes/menus + TUI), `OPENCODE` (v2 `┃` chrome/thought/stats), and `SHELL` (MOTD + traceback summaries). Extracts verified evidence and durations only. |
+| Processing | `output_processor.py` | Per-topic turn accumulation, outcome-scoped SHA-256 deduplication (survives scrolled-off prompts), modal panel lock (ignores ticking timers), delivery retry backoff, and restart seeding. |
+| Formatting | `output_formatter.py` | Emits the unified Telegram HTML notification standard with safe escaping, dedented bodies, balanced `<pre>` code splitting, and plain-text fallback. |
 
 ---
 
@@ -167,7 +168,7 @@ All configuration lives in `.env` (never committed). See [`.env.example`](.env.e
 
 ## 💬 Commands
 
-The bot registers its popup `/` menu automatically on startup (`set_my_commands` scoped to `ALLOWED_CHAT_ID`).
+The bot registers 16 core commands in its popup `/` menu automatically on startup (`set_my_commands` scoped to `ALLOWED_CHAT_ID`).
 
 ### Workspace & Lifecycle
 
@@ -189,9 +190,9 @@ The bot registers its popup `/` menu automatically on startup (`set_my_commands`
 | `/cli [command]` | Inside topic | Open verified native slash-command buttons or forward `/cli /<cmd>` |
 | `/cd <folder>` | Inside topic (SHELL) | Change working directory and keep `state.json` in sync |
 | `/git` | Inside topic | Concise read-only `git status -sb` & `git diff --stat` summary |
-| `/resume [filter]` | Inside topic | Resume a real saved conversation (uses live `pane_current_path`) |
-| `/models [filter]` | Inside topic | Pick a real supported model (in-place for OpenCode; confirmation before Agy/Codex restart) |
-| `/esc` · `/ctrl_c` · `/enter` · `/up` · `/down` · `/tab` | Inside topic | Send single `tmux` key events with immediate short confirmation |
+| `/resume [filter]` | Inside topic | Fresh picker showing target `Dir:` & per-conversation directories (uses live `pane_current_path`; notes honestly when a CLI omits metadata) |
+| `/models [filter]` | Inside topic | Fresh picker for real supported models (in-place for OpenCode; confirmation before Agy/Codex restart) |
+| `/esc` · `/ctrl_c` | Inside topic | Send `Escape` or `Ctrl+C` (`tmux` key events) with immediate short confirmation *(legacy `/enter`, `/up`, `/down`, `/tab` are hidden from the popup menu but still work if typed manually)* |
 
 Any plain text message or unknown `/command` inside a registered topic is forwarded directly to its `tmux` session (trailing `@botname` mentions are stripped automatically). In **Agy** mode, `/usage` and `/quota` query `agy usage --json` directly instead of opening a scrollable TUI modal.
 
@@ -207,29 +208,73 @@ Any plain text message or unknown `/command` inside a registered topic is forwar
 
 ## 📨 Output Formats
 
-Examples of processed Telegram bubble messages (actual output shapes from `output_formatter.py` and `bot.py`):
+All four providers share the same Telegram HTML notification standard rendered by `output_formatter.py` (with `html.escape()` and automatic plain-text fallback on entity parse errors):
 
 ```text
-✅ AGY · perbaiki parser dan jalankan test
+✅ IMPLEMENTASI SELESAI
 
-Parser AGY sudah diperbarui untuk menerima ukuran dua token.
+Perbaikan parser AGY selesai diterapkan.
 
-📄 File: cli_providers.py
-🧪 Test: 65 passed in 31.02s
+File:
+• cli_providers.py
+
+Verifikasi:
+✅ Test: 105 passed
+
+Status: Terverifikasi
+Provider: Agy
+Project: my-project
 ```
 
 ```text
-❌ AGY gagal · buat folder test
+✅ PEKERJAAN SELESAI
 
+Folder test sudah dibuat.
+
+📁 Lokasi:
+~/test
+
+Status: Selesai
+Provider: OpenCode
+Project: my-project
+Durasi: 16,6 detik
+```
+
+```text
+❌ PEKERJAAN GAGAL
+
+Permintaan: buat folder test
+
+Penyebab:
 Direktori kerja default /C:/example-project tidak ditemukan di sistem Linux ini.
-Mohon konfirmasi path lengkap yang valid.
+
+Status: Gagal
+Provider: Agy
+Project: my-project
 ```
 
 ```text
-✋ OPENCODE butuh input
+⏳ MEMBUTUHKAN TINDAKAN
+
+CLI sedang menunggu persetujuan atau input pengguna.
+
+Aktivitas:
 Permission required to run rm -rf build/
 
-Balas langsung · /esc · /enter · /ctrl_c
+Provider: OpenCode
+Project: my-project
+Pilih tombol di bawah atau balas langsung.
+```
+
+```text
+⚙️ SEDANG BEKERJA
+
+Memproses permintaan...
+Aktivitas: 2 langkah selesai
+
+Provider: Codex
+Project: my-project
+Durasi: 1 menit 20 detik · 00:15
 ```
 
 ```text
@@ -243,7 +288,7 @@ Reset: 2026-12-29 22:00
 ```
 
 ```text
-📋 AGY · /context
+📋 Agy · /context
 
 Models & Quota
 Weekly Limit Remaining 93.69%
@@ -271,8 +316,8 @@ stateDiagram-v2
 - **Reversible close**: closing a topic natively in Telegram pauses monitoring and invalidates stale inline buttons while **preserving the `tmux` session**.
 - **Automatic cleanup & approval controls**: the transient `⏳` status bubble is deleted automatically once a final report (`✅` / `❌` / `⏹️` / `🔌`) is delivered. When a CLI requests approval, the notification attaches contextual `✅ Allow` / `❌ Deny` / `Esc` buttons (handling both TUI menus and `[y/n]` prompts).
 - **Loading vs stuck vs offline detection**:
-  - While running, the bot edits a single status bubble (`⏳ AGY lagi jalan · 2 langkah · 1m 20s · 00:15`) every `HEARTBEAT_INTERVAL_SECONDS`.
-  - If a running CLI shows **no terminal change** for `STALL_WARNING_SECONDS` (default 5 min), it sends one automatic warning: `⚠️ AGY belum ada progres 5m`.
+  - While running, the bot edits a single status bubble (`⚙️ SEDANG BEKERJA` with elapsed time and clock) every `HEARTBEAT_INTERVAL_SECONDS`.
+  - If a running CLI shows **no terminal change** for `STALL_WARNING_SECONDS` (default 5 min), it sends one automatic warning (`⚠️ BELUM ADA PROGRES`).
   - If the host/laptop sleeps or loses internet, configure `HEALTHCHECK_URL` (e.g. free [Healthchecks.io](https://healthchecks.io/) or Uptime Kuma) so an external server alerts your Telegram when pings stop.
 - **Safe startup recovery**: `post_shutdown()` never overwrites `state.json` if `state.load()` did not complete (preventing accidental wipes on startup timeouts). Already-delivered completion fingerprints are seeded into memory on restart so finished reports are never re-sent.
 
@@ -287,6 +332,7 @@ stateDiagram-v2
 | Callback Protection | Per-topic random `ui_nonce` + `message_thread_id` verification + per-topic async lock (prevents double-click races & cross-topic replay). |
 | Command Allowlist | `/cli` inline buttons validate selected commands against `CLI_SLASH_COMMANDS[mode]`. |
 | Secret Redaction | `TokenRedactingFilter` scrubs exact `BOT_TOKEN` and `bot<id>:<secret>` patterns from logs. |
+| Safe HTML Delivery | All dynamic content is escaped via `html.escape()` with chunk splitting preserving `<pre>` tags and a `strip_html_tags()` plain-text fallback. |
 | Repo Hygiene | `.env`, `state.json`, `backups/`, and `*.log` are gitignored; `scripts/setup.sh` sets `.env` mode `0600`. |
 
 ---
@@ -322,7 +368,7 @@ remote-terminal-telegram/
 │   ├── terminal_observer.py      # Layer 1: read-only tmux observation
 │   ├── cli_output_parser.py      # Layer 2: CLI adapters & evidence extraction
 │   ├── output_processor.py       # Layer 3: buffers, dedupe, modal lock, backoff
-│   ├── output_formatter.py       # Layer 4: Telegram bubble formatter
+│   ├── output_formatter.py       # Layer 4: unified HTML notification formatter
 │   ├── cli_providers.py          # Conversation & model discovery, resume builder
 │   ├── remote_control.py         # /resume, /models, key commands, callbacks
 │   ├── remote_keyboard.py        # Key mappings & inline keyboard builders
