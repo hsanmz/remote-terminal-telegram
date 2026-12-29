@@ -573,6 +573,21 @@ def test_auto_mode_banner_does_not_trigger_waiting_for_input():
     assert "────" not in turn.assistant_final
 
 
+def test_codex_update_menu_detected_as_waiting_not_running():
+    codex_update = (
+        "  Update available · 0.179.0 → 0.180.0\n"
+        "  Release notes: https://github.com/openai/codex/releases/latest\n\n"
+        "› 1. Update now (runs `sh -c 'curl ...'`)\n"
+        "  2. Skip\n"
+        "  3. Skip until next version\n\n"
+        "  enter continue · esc skip"
+    )
+    turn = parse_codex_output(codex_update, "codex", previous_status="running")
+    assert turn.state == "waiting_input"
+    assert "Update available" in turn.approval_prompt
+    assert turn.user_prompt == ""
+
+
 @pytest.mark.asyncio
 async def test_tab_close_notifies_general_and_orphan_buttons_work_safely(tmp_path: Path):
     cfg = Config(

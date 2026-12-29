@@ -49,6 +49,8 @@ ACCOUNT_BANNER_RE = re.compile(
 AGY_HISTORY_RE = re.compile(r"^\s*(Conversations|Search:|No matching conversations\.|Keyboard:\s+↑/↓)", re.IGNORECASE)
 MODAL_HEADER_RE = re.compile(r"^\s*[└├]\s+(.+)$")
 MODAL_FOOTER_RE = re.compile(r"(esc\s+close|esc\s+go\s+back|ctrl\+home\s+top|←/→\s+switch\s+view|↑/↓\s+scroll)", re.IGNORECASE)
+CODEX_MENU_FOOTER_RE = re.compile(r"enter\s+continue\s*[·|]\s*esc\s+skip", re.IGNORECASE)
+MENU_CHOICE_PROMPT_RE = re.compile(r"^\s*[>›]\s*\d+\.\s+")
 SCROLL_COUNTER_RE = re.compile(r"^\s*\(\d+[–-]\d+\s+of\s+\d+\s+lines?\)\s*$", re.IGNORECASE)
 BLOCK_BAR_RE = re.compile(r"\[[█▓▒░=#\-\s]{4,}\]\s*")
 ACCOUNT_LINE_RE = re.compile(r"^\s*Account:\s+\S+@\S+", re.IGNORECASE)
@@ -352,11 +354,21 @@ def _parse_cli_tui(
                 turn.note = "modal_panel"
                 return turn
 
+    # Detect interactive startup menus (e.g. Codex "Update available ... enter continue · esc skip")
+    # so they trigger a clean waiting notification instead of a fake "running" heartbeat.
+    if CODEX_MENU_FOOTER_RE.search(tail_text):
+        header_line = next((l.strip() for l in non_empty if "update available" in l.lower()), "")
+        turn.state = "waiting_input"
+        turn.approval_prompt = (
+            f"{header_line}\nTap Esc untuk skip." if header_line else "Menu interaktif terbuka. Tap Enter atau Esc."
+        )
+        return turn
+
     # Track the last user prompt inside the active CLI session.
     last_prompt_idx = -1
     for i, line in enumerate(session_lines):
         stripped = line.strip()
-        if AGY_STATUS_BAR_RE.search(stripped) or BARE_PROMPT_RE.match(stripped):
+        if AGY_STATUS_BAR_RE.search(stripped) or BARE_PROMPT_RE.match(stripped) or MENU_CHOICE_PROMPT_RE.match(line):
             continue
         m = USER_PROMPT_RE.match(line)
         if m:

@@ -82,11 +82,26 @@ class RemoteControl:
             and query.message.chat.id == self.bot.config.allowed_chat_id
         )
 
-    async def _render_control(self, topic: TopicState, text: str, markup: InlineKeyboardMarkup) -> None:
+    async def _render_control(
+        self,
+        topic: TopicState,
+        text: str,
+        markup: InlineKeyboardMarkup,
+        *,
+        fresh: bool = False,
+    ) -> None:
         app = self.bot._app
         if app is None:
             return
         mid = topic.control_message_id
+        if fresh and mid is not None:
+            if hasattr(app.bot, "delete_message"):
+                try:
+                    await app.bot.delete_message(chat_id=self.bot.config.allowed_chat_id, message_id=mid)
+                except TelegramError:
+                    pass
+            mid = None
+            topic.control_message_id = None
         if mid is not None:
             try:
                 await app.bot.edit_message_text(
@@ -356,6 +371,7 @@ class RemoteControl:
             topic,
             text,
             build_picker_keyboard(topic.topic_id, nonce, items, 0, PICKER_PAGE_SIZE, "resume", query),
+            fresh=True,
         )
 
     async def _resume_fallback(self, topic: TopicState, query: str, err: str) -> None:
@@ -453,6 +469,7 @@ class RemoteControl:
             topic,
             text,
             build_picker_keyboard(topic.topic_id, nonce, items, 0, PICKER_PAGE_SIZE, "model", query),
+            fresh=True,
         )
 
     def _picker_text(self, header: str, cache: PickerCache, items: list[tuple[str, str]]) -> str:
