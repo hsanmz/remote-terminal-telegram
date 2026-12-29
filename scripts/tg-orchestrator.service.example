@@ -1,0 +1,16 @@
+[Unit]
+Description=Remote Terminal Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_LINUX_USER
+WorkingDirectory=/home/YOUR_LINUX_USER/remote-terminal-telegram
+ExecStart=/home/YOUR_LINUX_USER/remote-terminal-telegram/.venv/bin/tg-orchestrator
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

@@ -187,6 +187,8 @@ The bot registers its popup `/` menu automatically on startup (`set_my_commands`
 | --- | --- | --- |
 | `/agy` · `/codex` · `/opencode` · `/shell` | Inside topic | Switch active CLI mode in the current session |
 | `/cli [command]` | Inside topic | Open verified native slash-command buttons or forward `/cli /<cmd>` |
+| `/cd <folder>` | Inside topic (SHELL) | Change working directory and keep `state.json` in sync |
+| `/git` | Inside topic | Concise read-only `git status -sb` & `git diff --stat` summary |
 | `/resume [filter]` | Inside topic | Resume a real saved conversation (uses live `pane_current_path`) |
 | `/models [filter]` | Inside topic | Pick a real supported model (in-place for OpenCode; confirmation before Agy/Codex restart) |
 | `/esc` · `/ctrl_c` · `/enter` · `/up` · `/down` · `/tab` | Inside topic | Send single `tmux` key events with immediate short confirmation |
@@ -267,6 +269,7 @@ stateDiagram-v2
 ```
 
 - **Reversible close**: closing a topic natively in Telegram pauses monitoring and invalidates stale inline buttons while **preserving the `tmux` session**.
+- **Automatic cleanup & approval controls**: the transient `⏳` status bubble is deleted automatically once a final report (`✅` / `❌` / `⏹️` / `🔌`) is delivered. When a CLI requests approval, the notification attaches contextual `✅ Allow` / `❌ Deny` / `Esc` buttons (handling both TUI menus and `[y/n]` prompts).
 - **Loading vs stuck vs offline detection**:
   - While running, the bot edits a single status bubble (`⏳ AGY lagi jalan · 2 langkah · 1m 20s · 00:15`) every `HEARTBEAT_INTERVAL_SECONDS`.
   - If a running CLI shows **no terminal change** for `STALL_WARNING_SECONDS` (default 5 min), it sends one automatic warning: `⚠️ AGY belum ada progres 5m`.
@@ -309,7 +312,8 @@ remote-terminal-telegram/
 ├── pyproject.toml                # Package metadata, dependencies, pytest & ruff config
 ├── scripts/
 │   ├── setup.sh                  # Interactive setup wizard
-│   └── deploy.sh                 # Safe local deploy with backup & rollback
+│   ├── deploy.sh                 # Safe local deploy with backup & rollback
+│   └── tg-orchestrator.service.example  # systemd template for 24/7 VPS
 ├── src/tg_orchestrator/
 │   ├── __init__.py
 │   ├── __main__.py               # Enables `python -m tg_orchestrator`
@@ -355,6 +359,16 @@ ruff check src tests
 ./scripts/deploy.sh --skip-tests   # restart after running pytest separately
 ```
 
+### 24/7 VPS Deployment (`systemd`)
+
+Copy [`scripts/tg-orchestrator.service.example`](scripts/tg-orchestrator.service.example) to `/etc/systemd/system/tg-orchestrator.service`, replace `YOUR_LINUX_USER`, then run:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now tg-orchestrator
+sudo journalctl -u tg-orchestrator -f
+```
+
 Every pull request and push to `main` runs the CI matrix on Python **3.11** and **3.12** via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ---
@@ -376,8 +390,8 @@ Every pull request and push to `main` runs the CI matrix on Python **3.11** and 
 
 - [ ] Optional **FastAPI** adapter for webhook deployment and lightweight `/health` endpoint
 - [ ] Optional **OpenCode** verified slash-command discovery when CLI exposes a headless list
-- [ ] `/cd <folder>` command to change working directory and sync `state.json` in one step
-- [ ] `/git` read-only status & diff summary command
+- [x] `/cd <folder>` command to change working directory and sync `state.json` in one step
+- [x] `/git` read-only status & diff summary command
 
 ---
 

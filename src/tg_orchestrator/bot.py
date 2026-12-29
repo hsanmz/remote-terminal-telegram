@@ -101,6 +101,8 @@ MANAGEMENT_COMMANDS = {
     "opencode",
     "ctrl_c",
     "cli",
+    "cd",
+    "git",
     "status",
     "help",
     "start",
@@ -133,6 +135,8 @@ BOT_MENU_COMMANDS: list[BotCommand] = [
     BotCommand("opencode", "Mode OpenCode CLI"),
     BotCommand("shell", "Mode shell biasa"),
     BotCommand("cli", "Menu & kirim /command asli CLI"),
+    BotCommand("cd", "Pindah folder kerja (mode shell)"),
+    BotCommand("git", "Cek git status & diff ringkas"),
     BotCommand("resume", "Lanjut sesi CLI lama"),
     BotCommand("models", "Ganti model CLI"),
     BotCommand("esc", "Kirim Escape"),
@@ -435,6 +439,101 @@ class OrchestratorBot:
             logger.warning("Failed to send running status to topic %s: %s", topic_id, exc)
             return False
 
+    async def _delete_status_message(self, topic_id: int) -> None:
+        buf = self.processor.buffer_for(topic_id)
+        mid = buf.status_message_id
+        buf.status_message_id = None
+        if self._app is None or mid is None or not hasattr(self._app.bot, "delete_message"):
+            return
+        try:
+            await self._app.bot.delete_message(chat_id=self.config.allowed_chat_id, message_id=mid)
+        except TelegramError:
+            pass
+
+    def _build_approval_keyboard(self, topic_id: int, nonce: str) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("✅ Allow", callback_data=f"appr|{topic_id}|{nonce}|allow"),
+                    InlineKeyboardButton("❌ Deny", callback_data=f"appr|{topic_id}|{nonce}|deny"),
+                    InlineKeyboardButton("Esc", callback_data=f"appr|{topic_id}|{nonce}|esc"),
+                ]
+            ]
+        )
+
+    async def approval_callback_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Handle contextual one-tap Allow/Deny/Esc buttons for approval prompts."""
+        query = update.callback_query
+        if query is None:
+            return
+        if not self.remote._authorized_query(query):
+            await query.answer("Unauthorized", show_alert=True)
+            return
+        parts = (query.data or "").split("|", 3)
+        if len(parts) != 4 or parts[0] != "appr":
+            await query.answer("Invalid action", show_alert=True)
+            return
+        try:
+            payload_tid = int(parts[1])
+        except ValueError:
+            await query.answer("Invalid topic", show_alert=True)
+            return
+        nonce, choice = parts[2], parts[3]
+        thread_id = getattr(query.message, "message_thread_id", None)
+        if thread_id is None or thread_id != payload_tid:
+            await query.answer("Wrong topic", show_alert=True)
+            return
+
+        async with self.remote._cb_lock_for(thread_id):
+            topic = await self.state.get_topic(thread_id)
+            if topic is None or not topic.ui_nonce or topic.ui_nonce != nonce:
+                await query.answer("Tombol sudah kadaluarsa", show_alert=True)
+                return
+            if topic.topic_closed:
+                await query.answer("Topic sedang tertutup", show_alert=True)
+                return
+            if not await self.tmux.session_exists(topic.tmux_session) or not self.tmux.owns_session(topic.tmux_session):
+                topic.ui_nonce = ""
+                await self.state.upsert_topic(topic)
+                await query.answer("Sesi tmux tidak aktif", show_alert=True)
+                return
+
+            prompt_text = (getattr(query.message, "text", "") or "").lower()
+            is_yn = "[y/n]" in prompt_text or "(y/n)" in prompt_text
+            topic.ui_nonce = ""
+            topic.last_activity = utc_now()
+            async with self._lock_for(thread_id):
+                if choice == "allow":
+                    res = (
+                        await self.tmux.send_text(topic.tmux_session, "y", enter=True)
+                        if is_yn
+                        else await self.tmux.send_key(topic.tmux_session, "Enter")
+                    )
+                    label = "✅ Allowed"
+                elif choice == "deny":
+                    res = (
+                        await self.tmux.send_text(topic.tmux_session, "n", enter=True)
+                        if is_yn
+                        else await self.tmux.send_key(topic.tmux_session, "Escape")
+                    )
+                    label = "❌ Denied"
+                elif choice == "esc":
+                    res = await self.tmux.send_key(topic.tmux_session, "Escape")
+                    label = "↩️ Escape"
+                else:
+                    await query.answer("Invalid choice", show_alert=True)
+                    return
+                await self.state.upsert_topic(topic)
+            if not res.ok:
+                await query.answer("Gagal kirim ke tmux", show_alert=True)
+                return
+            await query.answer(label)
+            try:
+                await query.edit_message_text(label)
+            except TelegramError:
+                pass
+            self._spawn_capture(thread_id, delay=0.35)
+
     async def _deliver_report(self, topic: TopicState, report: ProcessedReport) -> bool:
         formatted = format_report(report)
         if not formatted.strip():
@@ -442,12 +541,31 @@ class OrchestratorBot:
         tid = topic.topic_id
         if report.kind == "running":
             return await self._upsert_status_message(tid, formatted)
+        if report.kind == "waiting" and self._app is not None:
+            nonce = self.remote._new_nonce(topic)
+            await self.state.upsert_topic(topic)
+            try:
+                await self._app.bot.send_message(
+                    chat_id=self.config.allowed_chat_id,
+                    message_thread_id=tid,
+                    text=formatted,
+                    reply_markup=self._build_approval_keyboard(tid, nonce),
+                    disable_web_page_preview=True,
+                )
+                self.processor.mark_delivered(tid, report.fingerprint)
+                return True
+            except TelegramError as exc:
+                if is_topic_thread_not_found_error(exc):
+                    await self._mark_topic_missing_suspected(tid, str(exc))
+                else:
+                    logger.warning("Failed to send waiting prompt to topic %s: %s", tid, exc)
+                    self.processor.record_delivery_failure(tid, report.fingerprint, asyncio.get_event_loop().time())
+                return False
         ok = await self._send_topic_message(tid, formatted)
         if ok:
             self.processor.mark_delivered(tid, report.fingerprint)
             if report.kind in {"success", "failed", "interrupted", "exited"}:
-                buf = self.processor.buffer_for(tid)
-                buf.status_message_id = None
+                await self._delete_status_message(tid)
         else:
             self.processor.record_delivery_failure(tid, report.fingerprint, asyncio.get_event_loop().time())
         return ok
@@ -745,6 +863,8 @@ class OrchestratorBot:
             "• /tab_close — tutup tab ini\n"
             "• /agy · /codex · /opencode · /shell — ganti CLI\n"
             "• /cli [perintah] — menu &amp; kirim /command asli CLI\n"
+            "• /cd &lt;folder&gt; — pindah folder kerja\n"
+            "• /git — cek status &amp; diff read-only\n"
             "• /resume [cari] — lanjut sesi lama\n"
             "• /models [cari] — ganti model\n"
             "• /esc · /ctrl_c · /enter · /up · /down · /tab\n\n"
@@ -1589,6 +1709,122 @@ class OrchestratorBot:
             return
         logger.error("Unhandled exception while handling update", exc_info=err)
 
+    async def _run_readonly_git(self, workdir: str, *git_args: str, timeout: float = 8.0) -> tuple[int, str, str]:
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "git",
+                "-C",
+                workdir,
+                *git_args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            return proc.returncode or 0, out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace")
+        except asyncio.TimeoutError:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                try:
+                    await proc.communicate()
+                except Exception:
+                    pass
+            return 124, "", "git command timed out"
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                try:
+                    await proc.communicate()
+                except Exception:
+                    pass
+            raise
+        except Exception as exc:
+            return 1, "", str(exc)
+
+    async def cd_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Change working directory in SHELL mode and keep state.json in sync."""
+        if not self._is_authorized(update):
+            await self._reject(update)
+            return
+        topic_id = self._topic_id_from_update(update)
+        if topic_id is None:
+            await self._reject(update, "Jalankan /cd di dalam tab.")
+            return
+        topic = await self.state.get_topic(topic_id)
+        if topic is None:
+            await self._reject(update, "Topic ini belum terdaftar.")
+            return
+        if topic.topic_closed:
+            await self._reject(update, "Topic sedang tertutup.")
+            return
+        raw = " ".join(context.args).strip() if context.args else ""
+        if not raw:
+            live = await self.tmux.pane_path(topic.tmux_session) if hasattr(self.tmux, "pane_path") else ""
+            await update.effective_message.reply_text(f"📁 {live or topic.workdir}")
+            return
+        if topic.mode in CLI_MODES:
+            await self._reject(
+                update,
+                "Sedang di mode CLI. Kembali ke /shell dulu untuk /cd (agar tidak terkirim sebagai prompt).",
+            )
+            return
+        base_dir = await self.tmux.pane_path(topic.tmux_session) if hasattr(self.tmux, "pane_path") else ""
+        base_path = Path(base_dir) if base_dir and Path(base_dir).is_dir() else Path(topic.workdir)
+        candidate = Path.home() if raw == "~" else Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = base_path / candidate
+        resolved = candidate.resolve()
+        if not resolved.exists() or not resolved.is_dir():
+            await self._reject(update, f"Folder tidak ditemukan: {resolved}")
+            return
+        if not self.config.is_path_allowed(resolved):
+            await self._reject(update, f"Folder di luar allowed roots: {resolved}")
+            return
+        async with self._lock_for(topic_id):
+            if not await self.tmux.session_exists(topic.tmux_session):
+                await self._reject(update, "Sesi tmux tidak aktif.")
+                return
+            res = await self.tmux.send_text(topic.tmux_session, f"cd {shlex.quote(str(resolved))}", enter=True)
+            if not res.ok:
+                await self._reject(update, f"Gagal pindah folder: {res.stderr or res.stdout}")
+                return
+            topic.workdir = str(resolved)
+            topic.last_activity = utc_now()
+            await self.state.upsert_topic(topic)
+        await update.effective_message.reply_text(f"📁 {resolved}")
+        self._schedule_dashboard_refresh()
+
+    async def git_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Show concise read-only git status and diff summary for the topic directory."""
+        if not self._is_authorized(update):
+            await self._reject(update)
+            return
+        topic_id = self._topic_id_from_update(update)
+        if topic_id is None:
+            await self._reject(update, "Jalankan /git di dalam tab.")
+            return
+        topic = await self.state.get_topic(topic_id)
+        if topic is None:
+            await self._reject(update, "Topic ini belum terdaftar.")
+            return
+        live_dir = await self.tmux.pane_path(topic.tmux_session) if hasattr(self.tmux, "pane_path") else ""
+        workdir = live_dir if live_dir and Path(live_dir).is_dir() else topic.workdir
+        rc_s, out_s, err_s = await self._run_readonly_git(workdir, "status", "-sb")
+        if rc_s != 0:
+            await self._reject(update, f"Bukan repo git atau gagal: {(err_s or out_s).strip()[:200]}")
+            return
+        _, out_d, _ = await self._run_readonly_git(workdir, "diff", "--stat")
+        status_lines = [l.rstrip() for l in out_s.splitlines() if l.strip()]
+        if len(status_lines) > 15:
+            status_lines = status_lines[:15] + [f"… (+{len(status_lines) - 15} file lagi)"]
+        diff_lines = [l.rstrip() for l in out_d.splitlines() if l.strip()]
+        if len(diff_lines) > 10:
+            diff_lines = diff_lines[:10] + [f"… (+{len(diff_lines) - 10} baris lagi)"]
+        parts = [f"📌 Git · {Path(workdir).name or workdir}", "\n".join(status_lines) or "clean"]
+        if diff_lines:
+            parts.append("\n".join(diff_lines))
+        await update.effective_message.reply_text("\n\n".join(parts)[:3500])
+
     async def post_init(self, app: Application) -> None:
         self._app = app
         self.topic_manager = TopicManager(app.bot, self.config.allowed_chat_id)
@@ -1663,6 +1899,8 @@ class OrchestratorBot:
 
         # Interactive CLI picker & key commands (/remote removed; use /esc, /ctrl_c, /enter, etc.).
         app.add_handler(CommandHandler("cli", self.cli_cmd))
+        app.add_handler(CommandHandler("cd", self.cd_cmd))
+        app.add_handler(CommandHandler("git", self.git_cmd))
         app.add_handler(CommandHandler("resume", self.remote.resume_cmd))
         app.add_handler(CommandHandler("models", self.remote.models_cmd))
         from .remote_keyboard import KEY_ACTIONS
@@ -1672,6 +1910,7 @@ class OrchestratorBot:
                 continue  # registered explicitly above via self.ctrl_c_cmd
             app.add_handler(CommandHandler(action, partial(self.remote.key_command, action=action)))
         app.add_handler(CallbackQueryHandler(self.orphan_callback_handler, pattern=r"^orph\|"))
+        app.add_handler(CallbackQueryHandler(self.approval_callback_handler, pattern=r"^appr\|"))
         app.add_handler(CallbackQueryHandler(self.cli_callback_handler, pattern=r"^cli\|"))
         app.add_handler(CallbackQueryHandler(self.remote.callback_handler))
 
