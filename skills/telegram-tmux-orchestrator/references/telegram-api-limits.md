@@ -31,7 +31,7 @@ Verified against **Telegram Bot API 8.2** and **python-telegram-bot 21.10**. Alw
 2. **On `forum_topic_reopened`**:
    - Clear `topic_closed = False`, restart/wake the watcher if the owned `tmux` session still exists, and refresh the dashboard.
 3. **On `Message thread not found` during send/edit**:
-   - Mark `suspected_missing = True` passively and throttle repeated warnings.
+   - Mark `topic_missing_suspected = True` passively and throttle repeated warnings.
    - Surface it in `/orphans` so the user confirms cleanup explicitly.
 4. **On `"message is not modified"` during dashboard edit**:
    - Treat as a benign no-op (prevents noisy error logs and retry loops).

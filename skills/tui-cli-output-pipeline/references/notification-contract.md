@@ -58,7 +58,16 @@ class ProcessedReport:
    - Split under the API ceiling (e.g. `<= 3500` chars for Telegram's 4096-char limit).
    - Prefer splitting on paragraph/line boundaries and reopen/close `<pre>` tags across chunks so formatting never breaks mid-message.
 5. **Deduplication fingerprint**:
-   - Hash `f"{kind}|{cli}|{body.strip() or prompt.strip()}|{'\\n'.join(errors)}"` with SHA-256 and take the first 16 hex chars.
+   - Hash canonical JSON:
+     ```python
+     payload = json.dumps(
+         [kind.strip().lower(), cli.strip().upper(), body.strip() or prompt.strip(), errors],
+         ensure_ascii=False,
+         separators=(",", ":"),
+     )
+     fingerprint = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
+     ```
+   - Using canonical JSON prevents delimiter-collision bugs that occur with naive `"|".join(...)`.
    - Persist `last_delivered_fingerprint` per session so restarts and scrolled-off prompts never emit duplicates.
 6. **Zero fabrication**:
    - Never guess changed files, test counts, exit codes, or failure causes.
