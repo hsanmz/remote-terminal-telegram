@@ -661,3 +661,189 @@ async def test_tab_close_notifies_general_and_orphan_buttons_work_safely(tmp_pat
             await bot._dashboard_task
         except asyncio.CancelledError:
             pass
+
+def test_opencode_v2_real_captures_suppress_noise_and_emit_one_clean_bubble():
+    cap1_banner = """\
+Tailscale s   Push peruba   Hapus proje   WSL2 Telegr + New session
+
+                                                      ▄
+
+                            /update to install v2.7.0
+
+   ┃
+   ┃  Build · Big Pickle OpenCode
+
+                                                                        2.0.26"""
+    t1 = parse_opencode_output(cap1_banner, "opencode", previous_status="idle")
+    assert t1.state == "idle"
+    assert t1.assistant_final == ""
+
+    cap2_thought = """\
+┃
+  ┃  buat folder test dong
+  ┃
+
+     ┃ Considering folder creation
+     ┃
+     ┃ The user asked me to create a test folder, which seems straightforward.
+     ┃ I’ll make sure to announce that antislop is active, just to be safe.
+
+  ┃
+  ┃  Build · Big Pickle OpenCode"""
+    t2 = parse_opencode_output(cap2_thought, "opencode", previous_status="idle")
+    assert t2.state == "running"
+    assert t2.user_prompt == "buat folder test dong"
+    assert "Considering folder creation" not in t2.assistant_final
+
+    cap3_tool = """\
+┃
+
+  ┃
+  ┃  $ ls -la | head -10
+  ┃
+  ┃  (3 earlier lines)
+  ┃  + ls -la | head -10
+  ┃  +          ~~~~
+  ┃      + CategoryInfo          : ObjectNotFound: (head:String) [],
+  ┃  CommandNotFoundException
+  ┃      + FullyQualifiedErrorId : CommandNotFoundException
+  ┃
+  ┃  Exited with code 1
+  ┃
+
+  ┃
+  ┃  Build · Big Pickle OpenCode"""
+    t3 = parse_opencode_output(cap3_tool, "opencode", previous_status="running")
+    assert t3.state == "running"
+    assert t3.tool_calls == ["$ ls -la | head -10"]
+    assert "CommandNotFoundException" not in t3.assistant_final
+
+    cap4_final = """\
+Tailscale    Push perub   Hapus proj   WSL2 Teleg   Membuat folder test    +
+     ┃ Reporting the issue
+     ┃
+     ┃ The folder was created successfully with the first command.
+     ┃ I’ll keep the report clear and concise.
+
+     Folder test sudah dibuat di \\\\wsl.localhost\\Ubuntu\\home\\user\\
+     test.
+
+     Build · Big Pickle · 16.6s · 38.9 tok/s
+
+  ┃
+  ┃  Build · Big Pickle OpenCode"""
+    t4 = parse_opencode_output(cap4_final, "opencode", previous_status="running")
+    assert t4.state == "completed"
+    assert "Reporting the issue" not in t4.assistant_final
+    assert "┃" not in t4.assistant_final
+    assert "Tailscale" not in t4.assistant_final
+    assert "tok/s" not in t4.assistant_final
+    assert "Folder test sudah dibuat" in t4.assistant_final
+
+    proc = OutputProcessor()
+    _, rep = proc.process(_snap(5, "OPENCODE", cap4_final, cmd="opencode"), previous_status="running", now=1.0)
+    assert rep is not None and rep.kind == "success"
+    formatted = format_report(rep)
+    assert formatted.startswith("✅ OPENCODE selesai")
+    assert "\nFolder test sudah dibuat" in formatted  # dedented cleanly!
+
+
+def test_codex_update_box_and_shell_motd_suppressed():
+    codex_box = (
+        "╭────────────────────────────────────╮\n"
+        "│ ✨ Update available! 0.179 -> 0.180 │\n"
+        "│ See full release notes: https://x  │\n"
+        "╰────────────────────────────────────╯\n"
+        "  >_ OpenAI Codex (v0.179.0)\n"
+        "› Ask Codex to do anything"
+    )
+    tc = parse_codex_output(codex_box, "codex", previous_status="idle")
+    assert tc.state == "idle"
+    assert tc.assistant_final == ""
+
+    motd = (
+        "Welcome to Ubuntu 24.04.4 LTS\n"
+        " * Documentation: https://help.ubuntu.com\n"
+        "System information as of Wed Dec 30\n"
+        "Memory usage: 44%\n"
+        "This message is shown once a day. To disable it please create the /home/u/.hushlogin file.\n"
+        "user@host:~$ "
+    )
+    ts = parse_shell_output(motd, "bash", previous_status="idle")
+    assert ts.state == "idle"
+    assert ts.assistant_final == ""
+
+
+@pytest.mark.asyncio
+async def test_tab_close_notifies_general_and_orphan_buttons_work_safely(tmp_path: Path):
+    cfg = Config(
+        bot_token="TEST_TOKEN",
+        allowed_user_id=111,
+        allowed_chat_id=-100222,
+        allowed_project_roots=[tmp_path],
+        state_file=tmp_path / "state.json",
+    )
+
+    class MockTmux:
+        session_prefix = "tgorch"
+        def __init__(self): self.sessions = {"tgorch_10", "tgorch_15", "personal"}
+        def owns_session(self, s): return s.startswith("tgorch_")
+        def make_session_name(self, tid): return f"tgorch_{tid}"
+        def is_session_for_topic(self, s, tid): return s == f"tgorch_{tid}"
+        async def list_owned_sessions(self): return sorted(s for s in self.sessions if self.owns_session(s))
+        async def kill_session(self, s):
+            if not self.owns_session(s): return SimpleNamespace(ok=False, stderr="non-owned")
+            self.sessions.discard(s)
+            return SimpleNamespace(ok=True, stdout="", stderr="")
+
+    class FakeTg:
+        def __init__(self): self.sent = []; self.edits = []
+        async def send_message(self, **kw): self.sent.append(kw); return SimpleNamespace(message_id=1)
+        async def edit_message_text(self, **kw): self.edits.append(kw); return SimpleNamespace(message_id=1)
+
+    async def _noop_del(tid): return None
+
+    bot = OrchestratorBot(cfg)
+    bot.tmux = MockTmux()
+    bot.topic_manager = SimpleNamespace(delete_topic=_noop_del)
+    tg = FakeTg()
+    bot._app = SimpleNamespace(bot=tg)
+    await bot.state.load()
+    await bot.state.upsert_topic(TopicState(topic_id=10, name="proj [AGY]", tmux_session="tgorch_10", workdir=str(tmp_path), mode="AGY"))
+
+    # /tab_close sends concise notice to General (no message_thread_id)
+    upd_close = SimpleNamespace(
+        effective_user=SimpleNamespace(id=111),
+        effective_chat=SimpleNamespace(id=-100222),
+        effective_message=SimpleNamespace(message_thread_id=10),
+    )
+    await bot.tab_close_cmd(upd_close, context=SimpleNamespace(args=[]))
+    general_msgs = [m for m in tg.sent if "message_thread_id" not in m]
+    assert len(general_msgs) == 1
+    assert "Tab ditutup" in general_msgs[0]["text"]
+    assert "proj [AGY]" in general_msgs[0]["text"]
+
+    # /orphans one-tap button refuses unauthorized & non-owned, kills only tgorch_15
+    answers = []
+    class FakeQ:
+        def __init__(self, data, uid=111):
+            self.data = data
+            self.from_user = SimpleNamespace(id=uid)
+            self.message = SimpleNamespace(chat=SimpleNamespace(id=-100222), message_thread_id=None)
+        async def answer(self, txt=None, show_alert=False): answers.append((txt, show_alert))
+        async def edit_message_text(self, text, **kw): tg.edits.append({"text": text, **kw})
+
+    await bot.orphan_callback_handler(SimpleNamespace(callback_query=FakeQ("orph|kill|tgorch_15", uid=999)), context=SimpleNamespace())
+    assert "tgorch_15" in bot.tmux.sessions
+    await bot.orphan_callback_handler(SimpleNamespace(callback_query=FakeQ("orph|kill|personal")), context=SimpleNamespace())
+    assert "personal" in bot.tmux.sessions
+    await bot.orphan_callback_handler(SimpleNamespace(callback_query=FakeQ("orph|kill|tgorch_15")), context=SimpleNamespace())
+    assert "tgorch_15" not in bot.tmux.sessions
+    assert "personal" in bot.tmux.sessions
+
+    if bot._dashboard_task and not bot._dashboard_task.done():
+        bot._dashboard_task.cancel()
+        try:
+            await bot._dashboard_task
+        except asyncio.CancelledError:
+            pass

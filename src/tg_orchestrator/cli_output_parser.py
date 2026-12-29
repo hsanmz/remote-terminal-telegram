@@ -60,6 +60,32 @@ USER_PROMPT_RE = re.compile(r"^\s*[>›]\s+(.+)$")
 BARE_PROMPT_RE = re.compile(r"^\s*[>›]\s*$")
 CODEX_IDLE_LINE_RE = re.compile(r"(Ask Codex to do anything|\?\s*for shortcuts)", re.IGNORECASE)
 OPENCODE_IDLE_LINE_RE = re.compile(r"(Ask anything|shift\+tab agents|ctrl\+p commands)", re.IGNORECASE)
+# OpenCode v2.0+ real TUI patterns
+OPENCODE_BAR_LINE_RE = re.compile(r"^(\s*)┃(.*)$")
+OPENCODE_FOOTER_MODE_RE = re.compile(r"^\s*(?:build|plan|code|chat)\s*[·•]\s+.+\bopencode\s*$", re.IGNORECASE)
+OPENCODE_STATS_RE = re.compile(
+    r"^\s*(?:build|plan|code|chat)\s*[·•]\s+.+[·•]\s*\d+(?:\.\d+)?s(?:\s*[·•]\s*\d+(?:\.\d+)?\s*tok/s)?\s*$",
+    re.IGNORECASE,
+)
+OPENCODE_TAB_BAR_RE = re.compile(r"(\+\s*new session|\s{3,}\+\s*$)", re.IGNORECASE)
+OPENCODE_UPDATE_RE = re.compile(r"^\s*/update\s+to\s+install\s+v?\d", re.IGNORECASE)
+SEMVER_ONLY_RE = re.compile(r"^\s*v?\d+\.\d+\.\d+(?:[-+.\w]*)?\s*$")
+OPENCODE_TOOL_CMD_RE = re.compile(r"^\s*\$\s+(.+)$")
+OPENCODE_EARLIER_LINES_RE = re.compile(r"^\(\d+\s+earlier lines?\)$", re.IGNORECASE)
+# Codex v0.179+ bordered update box lines
+CODEX_BOX_CONTENT_RE = re.compile(r"^\s*[│┃].*[│┃]\s*$")
+# Ubuntu / WSL login MOTD lines
+SHELL_MOTD_RE = re.compile(
+    r"(welcome to ubuntu|^\*\s*(documentation|management|support):|"
+    r"^system information as of|^system load:|^usage of /:|"
+    r"^memory usage:|^swap usage:|^expanded security maintenance|"
+    r"updates can be applied immediately|standard security updates|"
+    r"additional security updates can be applied|learn more about enabling esm|"
+    r"the list of available updates|to check for new updates run:|"
+    r"updates could not be installed|unattended-upgrades\.log|"
+    r"this message is shown once a day|\.hushlogin)",
+    re.IGNORECASE,
+)
 
 # Evidence extraction patterns (conservative; only exact matches kept).
 ERROR_LINE_RE = re.compile(
@@ -158,7 +184,19 @@ def is_noise_line(line: str, mode: str = "") -> bool:
         return True
     if mode == "CODEX" and CODEX_IDLE_LINE_RE.search(stripped):
         return True
-    if mode == "OPENCODE" and OPENCODE_IDLE_LINE_RE.search(stripped):
+    if mode == "OPENCODE" and (
+        OPENCODE_IDLE_LINE_RE.search(stripped)
+        or OPENCODE_TAB_BAR_RE.search(stripped)
+        or OPENCODE_UPDATE_RE.match(stripped)
+        or OPENCODE_FOOTER_MODE_RE.match(stripped)
+        or OPENCODE_STATS_RE.match(stripped)
+        or SEMVER_ONLY_RE.match(stripped)
+        or stripped == "▄"
+    ):
+        return True
+    if mode == "CODEX" and CODEX_BOX_CONTENT_RE.match(line):
+        return True
+    if mode == "SHELL" and SHELL_MOTD_RE.search(stripped):
         return True
     # Standalone tilde or short cwd banner line right under logo
     if stripped == "~":
@@ -532,7 +570,8 @@ def parse_shell_output(
 
     filtered: list[str] = []
     for l in body_lines:
-        if BOX_LINE_RE.match(l.strip()) or SPINNER_RE.search(l):
+        s = l.strip()
+        if BOX_LINE_RE.match(s) or SPINNER_RE.search(l) or SHELL_MOTD_RE.search(s):
             turn.suppressed_noise_count += 1
             continue
         filtered.append(l.rstrip())
@@ -603,6 +642,14 @@ def parse_codex_output(
     )
 
 
+def _join_wrapped_lines(lines: list[str]) -> str:
+    """Keep blank-line paragraph breaks and code intact while trimming outer padding."""
+    cleaned = _trim_blank_edges(lines)
+    if not cleaned:
+        return ""
+    return "\n".join(l.rstrip() for l in cleaned).strip()
+
+
 def parse_opencode_output(
     text: str,
     pane_cmd: str,
@@ -611,14 +658,166 @@ def parse_opencode_output(
     pending_interrupt: bool = False,
     known_cli_running: bool = True,
 ) -> ParsedTurn:
-    return _parse_cli_tui(
-        "OPENCODE",
-        text,
-        pane_cmd,
-        previous_status=previous_status,
-        pending_interrupt=pending_interrupt,
-        known_cli_running=known_cli_running,
-    )
+    """Dedicated parser for OpenCode v2 (`┃`-bordered TUI) and v1 (`Ask anything`) layouts."""
+    raw_lines = text.splitlines()
+    # Fall back to legacy generic parser if this looks like OpenCode v1 (no `┃` chrome).
+    if not any("┃" in l for l in raw_lines):
+        return _parse_cli_tui(
+            "OPENCODE",
+            text,
+            pane_cmd,
+            previous_status=previous_status,
+            pending_interrupt=pending_interrupt,
+            known_cli_running=known_cli_running,
+        )
+
+    turn = ParsedTurn(cli="OPENCODE", state="idle")
+    cmd = (pane_cmd or "").rsplit("/", 1)[-1].strip().lower()
+    non_empty = [l for l in raw_lines if l.strip()]
+
+    if cmd in SHELL_COMMANDS and known_cli_running:
+        turn.state = "exited"
+        turn.note = f"pane command is {cmd}"
+        _extract_evidence(non_empty[-15:], turn)
+        return turn
+
+    # Strip tab bar, update banner, version, and bare decorative glyphs first.
+    # Split lines into bordered (`┃`) blocks vs un-bordered assistant response prose.
+    prose_lines: list[str] = []
+    prompt_candidates: list[str] = []
+    has_stats_line = False
+    has_footer_mode = False
+    last_stats_idx = -1
+    last_thought_or_tool_idx = -1
+    in_tool_block = False
+
+    # Pass 1: find completion stats line (`Build · Big Pickle · 16.6s · 38.9 tok/s`) and
+    # the last bordered thought/tool/prompt line.
+    cleaned_seq: list[tuple[int, str, str]] = []  # (orig_idx, kind, content)
+    for i, line in enumerate(raw_lines):
+        stripped = line.strip()
+        if not stripped:
+            cleaned_seq.append((i, "blank", ""))
+            continue
+        if (
+            OPENCODE_TAB_BAR_RE.search(stripped)
+            or OPENCODE_UPDATE_RE.match(stripped)
+            or SEMVER_ONLY_RE.match(stripped)
+            or (len(LOGO_GLYPH_RE.findall(stripped)) >= 1 and len(stripped) <= 4)
+        ):
+            turn.suppressed_noise_count += 1
+            continue
+        if OPENCODE_STATS_RE.match(stripped):
+            has_stats_line = True
+            last_stats_idx = i
+            turn.suppressed_noise_count += 1
+            continue
+        if OPENCODE_FOOTER_MODE_RE.match(stripped) or OPENCODE_IDLE_LINE_RE.search(stripped):
+            has_footer_mode = True
+            turn.suppressed_noise_count += 1
+            continue
+
+        bm = OPENCODE_BAR_LINE_RE.match(line)
+        if bm:
+            indent_len = len(bm.group(1))
+            inner = bm.group(2).strip()
+            if not inner:
+                turn.suppressed_noise_count += 1
+                continue
+            if OPENCODE_FOOTER_MODE_RE.match(inner):
+                has_footer_mode = True
+                turn.suppressed_noise_count += 1
+                continue
+            tm = OPENCODE_TOOL_CMD_RE.match(inner)
+            if tm:
+                in_tool_block = True
+                last_thought_or_tool_idx = i
+                turn.tool_calls.append(f"$ {tm.group(1).strip()}")
+                continue
+            if in_tool_block or OPENCODE_EARLIER_LINES_RE.match(inner) or inner.startswith(("+", "Exited with code")):
+                last_thought_or_tool_idx = i
+                turn.suppressed_noise_count += 1
+                continue
+            # Deeply indented `┃` (4+ spaces) is OpenCode's internal thought block.
+            if indent_len >= 4:
+                last_thought_or_tool_idx = i
+                turn.suppressed_noise_count += 1
+                continue
+            # Otherwise it's a user prompt inside the top `┃` box.
+            prompt_candidates.append(inner)
+            last_thought_or_tool_idx = i
+            continue
+
+        in_tool_block = False
+        cleaned_seq.append((i, "prose", line.rstrip()))
+
+    if prompt_candidates:
+        # Take the last user prompt line (excluding stray CLI chrome).
+        turn.user_prompt = prompt_candidates[-1]
+
+    # Collect un-bordered prose ONLY after the last thought/tool/prompt box (and before stats).
+    for orig_idx, kind, content in cleaned_seq:
+        if orig_idx <= last_thought_or_tool_idx:
+            continue
+        if last_stats_idx >= 0 and orig_idx >= last_stats_idx:
+            continue
+        if kind == "blank":
+            if prose_lines and prose_lines[-1] != "":
+                prose_lines.append("")
+            continue
+        if SPINNER_RE.search(content) or PROCESSING_RE.search(content):
+            turn.suppressed_noise_count += 1
+            continue
+        prose_lines.append(content)
+
+    # Fallback: if no `┃` box precedes an approval prompt, inspect prose lines directly.
+    check_approval_text = "\n".join(l for _, k, l in cleaned_seq if k == "prose")[-600:]
+    if APPROVAL_RE.search(check_approval_text):
+        turn.state = "waiting_input"
+        turn.approval_prompt = _extract_approval_lines(
+            [l for _, k, l in cleaned_seq if k == "prose"][-10:], "OPENCODE"
+        )
+        return turn
+
+    if pending_interrupt or INTERRUPT_RE.search("\n".join(non_empty[-8:])):
+        turn.state = "interrupted"
+        turn.assistant_final = _join_wrapped_lines(prose_lines)
+        return turn
+
+    final_text = _join_wrapped_lines(prose_lines)
+    tail_raw = "\n".join(non_empty[-6:])
+    if SPINNER_RE.search(tail_raw) and not has_stats_line:
+        turn.state = "running"
+        return turn
+
+    if has_stats_line and final_text:
+        turn.assistant_final = final_text
+        _extract_evidence(final_text.splitlines(), turn)
+        # Only mark failed when the assistant's own final answer reports failure.
+        if re.search(r"(?i)(^gagal\b|command failed|traceback \(most recent|no such directory)", final_text):
+            turn.state = "failed"
+        else:
+            turn.state = "completed"
+        return turn
+
+    # Only banner / tab bar / empty input box -> idle (never emit spam `✅ selesai`!).
+    if not turn.user_prompt and not turn.tool_calls and not final_text:
+        turn.state = "idle"
+        return turn
+
+    # User prompt or tool block visible without stats line yet -> still running!
+    if turn.user_prompt or turn.tool_calls:
+        turn.state = "running"
+        return turn
+
+    if has_footer_mode and final_text:
+        turn.assistant_final = final_text
+        _extract_evidence(final_text.splitlines(), turn)
+        turn.state = "completed" if previous_status == "running" else "idle"
+        return turn
+
+    turn.state = "running"
+    return turn
 
 
 def parse_cli_output(

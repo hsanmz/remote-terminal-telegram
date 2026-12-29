@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
+import textwrap
+
 from .output_processor import ProcessedReport
+
+
+def _clean_bubble_body(text: str) -> str:
+    """Remove uniform leading TUI margin while preserving relative/code indentation."""
+    raw = (text or "").strip("\n")
+    if not raw:
+        return ""
+    dedented = textwrap.dedent(raw).strip()
+    return dedented
 
 
 def _short_title(title: str, limit: int = 64) -> str:
@@ -93,7 +104,7 @@ def format_report(report: ProcessedReport) -> str:
         lines = [f"❌ {report.cli} gagal{head_suffix}"]
         if report.final_response.strip():
             lines.append("")
-            lines.append(report.final_response.strip())
+            lines.append(_clean_bubble_body(report.final_response))
         if report.errors:
             extra_errors = [e for e in report.errors if e not in report.final_response]
             if extra_errors:
@@ -112,7 +123,7 @@ def format_report(report: ProcessedReport) -> str:
         lines = [f"📋 {report.cli}{head_suffix}"]
         if report.final_response.strip():
             lines.append("")
-            lines.append(report.final_response.strip())
+            lines.append(_clean_bubble_body(report.final_response))
         lines.append("")
         lines.append("Tutup panel: /esc")
         return "\n".join(lines).strip()
